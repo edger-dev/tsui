@@ -1,10 +1,30 @@
 [workspace]
 resolver = "2"
-members = []
+members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
 license = "MIT"
+
+[workspace.dependencies]
+# Upstream pilot dependencies pinned at the Slice 0/1 head revisions (local
+# checkouts via file:// so the workspace resolves offline).
+hub-protocol = { git = "file:///home/yj/agents/edger/hub", rev = "bfcea1a" }
+hub = { git = "file:///home/yj/agents/edger/hub", rev = "bfcea1a" }
+moco-repo = { git = "file:///home/yj/agents/edger/moco", rev = "4f9157d" }
+moco-nix = { git = "file:///home/yj/agents/edger/moco", rev = "4f9157d" }
+moco-incus = { git = "file:///home/yj/agents/edger/moco", rev = "4f9157d" }
+moco-hub = { git = "file:///home/yj/agents/edger/moco", rev = "4f9157d" }
+moco-node = { git = "file:///home/yj/agents/edger/moco", rev = "4f9157d" }
+node = { git = "file:///home/yj/agents/edger/hub", rev = "bfcea1a" }
+
+# The vox/phon/facet rc.7 handshake schema-decode regression is avoided by
+# pinning the rc.5 family that hub and moco lock (see Cargo.lock).
+vox = { version = "=0.10.0-rc.5" }
+facet = { version = "=0.50.0-rc.5" }
+facet-json = { version = "=0.50.0-rc.5" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "sync", "io-util"] }
+serde_json = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"          # rule: (rung 2) unsafe is forbidden outright

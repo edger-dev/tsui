@@ -1,0 +1,16 @@
+[package]
+name = "tsui-web"
+version = "0.1.0-dev"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tsui-core = { path = "../tsui-core" }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

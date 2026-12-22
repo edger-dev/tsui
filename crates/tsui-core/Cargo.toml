@@ -1,0 +1,13 @@
+[package]
+name = "tsui-core"
+version = "0.1.0-dev"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+moco-repo = { workspace = true }
+moco-nix = { workspace = true }
+moco-incus = { workspace = true }

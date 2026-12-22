@@ -1,0 +1,399 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! TDD tests for `tsui-core`'s `FleetStore` reducer and `render_view` projection.
+//!
+//! implements: 1883cbf4100f87096e5c7c99cea2ee950adb71bb3e46f2aea041e2667556cc64@1883cbf4100f87096e5c7c99cea2ee950adb71bb3e46f2aea041e2667556cc64
+//! implements: 37ef18047916b2072666d2d3fd6265987957ef748049a99ba17e022ab3a85e8f@37ef18047916b2072666d2d3fd6265987957ef748049a99ba17e022ab3a85e8f
+//! task: 864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4@864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4
+
+mod common;
+
+use common::{container, incus_payload, nix_payload, nix_status, repo_payload, repo_status};
+use moco_incus::schema::{ContainerKind, ContainerState};
+use tsui_core::fleet::{
+    CellKind, FleetStore, NodeOverview, NodeRef, TopologyChange, render_view, stale_nodes,
+};
+use tsui_core::ui::{Block, StatusTone, View};
+
+const NOW: u64 = 1_700_000_010_000;
+
+fn node<'a>(overview: &'a tsui_core::fleet::FleetOverview, id: &str) -> &'a NodeOverview {
+    overview
+        .nodes
+        .iter()
+        .find(|n| n.node_id == id)
+        .unwrap_or_else(|| panic!("node `{id}` missing from overview"))
+}
+
+#[test]
+fn retained_fleet_events_decode_into_per_node_cells() {
+    let mut store = FleetStore::new();
+    store.apply_fleet_event(
+        "fleet.edger.repo",
+        &repo_payload(vec![repo_status("tsui", true), repo_status("moco", false)]),
+        100,
+        true,
+    );
+    store.apply_fleet_event("fleet.edger.nix", &nix_payload(&nix_status(36)), 200, true);
+    store.apply_fleet_event(
+        "fleet.edger.incus",
+        &incus_payload(vec![
+            container(
+                "yolo",
+                ContainerState::Running,
+                ContainerKind::NixOS,
+                Some("edger-yolo"),
+            ),
+            container("proxy", ContainerState::Running, ContainerKind::OCI, None),
+        ]),
+        300,
+        true,
+    );
+
+    let overview = store.overview();
+    let edger = node(&overview, "edger");
+    let repos = edger.repos.as_ref().expect("repos decoded");
+    assert_eq!(repos.len(), 2);
+    assert_eq!(repos[0].name, "tsui");
+    assert!(repos[0].dirty);
+    assert_eq!(repos[1].name, "moco");
+    assert!(!repos[1].dirty);
+
+    let nix = edger.nix.as_ref().expect("nix decoded");
+    assert_eq!(nix.system.as_ref().map(|g| g.generation), Some(36));
+
+    let incus = edger.incus.as_ref().expect("incus decoded");
+    assert_eq!(incus.len(), 2);
+    assert_eq!(incus[0].self_node_id.as_deref(), Some("edger-yolo"));
+    assert_eq!(incus[1].self_node_id, None);
+
+    // last_seen advances to the newest event for the node.
+    assert_eq!(
+        store.node_state("edger").and_then(|s| s.last_seen_unix_ms),
+        Some(300)
+    );
+    assert!(overview.nodes.iter().all(|n| n.decode_error.is_none()));
+}
+
+#[test]
+fn empty_payload_deletes_only_that_cell_snapshot() {
+    let mut store = FleetStore::new();
+    store.apply_fleet_event(
+        "fleet.edger.repo",
+        &repo_payload(vec![repo_status("tsui", false)]),
+        100,
+        true,
+    );
+    store.apply_fleet_event("fleet.edger.nix", &nix_payload(&nix_status(1)), 100, true);
+    store.apply_fleet_event("fleet.edger.repo", &[], 150, false);
+
+    let overview = store.overview();
+    let edger = node(&overview, "edger");
+    assert!(edger.repos.is_none(), "deleted repo cell is gone");
+    assert!(edger.nix.is_some(), "sibling nix cell survives");
+}
+
+#[test]
+fn undecodable_payload_records_decode_error_without_disturbing_other_cells() {
+    let mut store = FleetStore::new();
+    store.apply_fleet_event(
+        "fleet.edger.repo",
+        &repo_payload(vec![repo_status("tsui", false)]),
+        100,
+        true,
+    );
+    store.apply_fleet_event("fleet.edger.nix", b"not styx {{{", 120, false);
+
+    let overview = store.overview();
+    let edger = node(&overview, "edger");
+    assert!(edger.repos.is_some(), "healthy repos survive a broken sibling");
+    assert!(edger.nix.is_none(), "broken nix payload is not stored");
+    let error = edger.decode_error.as_deref().expect("decode error recorded");
+    assert!(!error.is_empty());
+    let state = store.node_state("edger").expect("edger tracked");
+    let recorded = state
+        .cells
+        .get(&CellKind::Nix)
+        .and_then(|c| c.decode_error.as_deref());
+    assert_eq!(recorded, Some(error));
+}
+
+#[test]
+fn topology_snapshot_and_events_track_online_links_and_last_seen() {
+    let mut store = FleetStore::new();
+    store.apply_topology_snapshot(
+        &[
+            NodeRef {
+                node_id: "edger".into(),
+                links: vec!["stable".into()],
+            },
+            NodeRef {
+                node_id: "pc".into(),
+                links: vec!["stable".into()],
+            },
+        ],
+        1_000,
+    );
+    assert!(store.node_state("edger").expect("edger tracked").online);
+    assert_eq!(
+        store.node_state("pc").expect("pc tracked").links,
+        vec!["stable"]
+    );
+
+    // A link drops on pc.
+    store.apply_topology_event(&TopologyChange::LinkDisconnected {
+        node_id: "pc".into(),
+        link: "stable".into(),
+    });
+    assert!(store.node_state("pc").expect("pc tracked").online);
+    assert!(store.node_state("pc").expect("pc tracked").links.is_empty());
+
+    // The last link drops: node goes offline but keeps last_seen.
+    store.apply_topology_event(&TopologyChange::NodeDisconnected("pc".into()));
+    let pc = store.node_state("pc").expect("pc tracked");
+    assert!(!pc.online);
+    assert_eq!(pc.last_seen_unix_ms, Some(1_000));
+
+    // edger's snapshot is retained even after it disconnects.
+    store.apply_fleet_event("fleet.edger.nix", &nix_payload(&nix_status(7)), 2_000, false);
+    store.apply_topology_event(&TopologyChange::NodeDisconnected("edger".into()));
+    let edger = store.node_state("edger").expect("edger tracked");
+    assert!(!edger.online);
+    assert_eq!(edger.last_seen_unix_ms, Some(2_000));
+    assert!(edger.cells.contains_key(&CellKind::Nix));
+
+    // Reconnecting marks online again.
+    store.apply_topology_event(&TopologyChange::NodeConnected(NodeRef {
+        node_id: "edger".into(),
+        links: vec!["stable".into()],
+    }));
+    assert!(store.node_state("edger").expect("edger tracked").online);
+}
+
+#[test]
+fn overview_nests_self_node_id_containers_under_their_host_without_duplication() {
+    let mut store = FleetStore::new();
+    store.apply_topology_snapshot(
+        &[
+            NodeRef {
+                node_id: "edger".into(),
+                links: vec!["stable".into()],
+            },
+            NodeRef {
+                node_id: "edger-yolo".into(),
+                links: vec!["stable".into()],
+            },
+            NodeRef {
+                node_id: "sora".into(),
+                links: vec!["stable".into()],
+            },
+        ],
+        100,
+    );
+    store.apply_fleet_event(
+        "fleet.edger.incus",
+        &incus_payload(vec![
+            container(
+                "yolo",
+                ContainerState::Running,
+                ContainerKind::NixOS,
+                Some("edger-yolo"),
+            ),
+            container("proxy", ContainerState::Running, ContainerKind::OCI, None),
+        ]),
+        100,
+        true,
+    );
+    store.apply_fleet_event(
+        "fleet.edger-yolo.repo",
+        &repo_payload(vec![repo_status("tsui", false)]),
+        110,
+        true,
+    );
+    store.apply_fleet_event(
+        "fleet.edger.repo",
+        &repo_payload(vec![repo_status("moco", true)]),
+        110,
+        true,
+    );
+    store.apply_fleet_event("fleet.sora.nix", &nix_payload(&nix_status(3)), 120, true);
+
+    let overview = store.overview();
+    let ids: Vec<&str> = overview.nodes.iter().map(|n| n.node_id.as_str()).collect();
+    assert!(ids.contains(&"edger"), "host edger stays top-level");
+    assert!(ids.contains(&"sora"), "unrelated node sora stays top-level");
+    assert!(
+        !ids.contains(&"edger-yolo"),
+        "container node must not be duplicated at top level: {ids:?}"
+    );
+
+    let edger = node(&overview, "edger");
+    let incus = edger
+        .incus
+        .as_ref()
+        .expect("incus replaced by nested entries");
+    assert_eq!(incus.len(), 2);
+    let yolo = incus.iter().find(|c| c.name == "yolo").expect("yolo entry");
+    let nested = yolo
+        .nested
+        .as_ref()
+        .expect("self_node_id container carries the nested node");
+    assert_eq!(nested.node_id, "edger-yolo");
+    assert!(nested.online);
+    assert_eq!(
+        nested
+            .repos
+            .as_ref()
+            .and_then(|r| r.first())
+            .map(|r| r.name.as_str()),
+        Some("tsui")
+    );
+    let proxy = incus
+        .iter()
+        .find(|c| c.name == "proxy")
+        .expect("proxy entry");
+    assert!(
+        proxy.nested.is_none(),
+        "lightweight container has no nested node"
+    );
+
+    // Only the host carries repos at top level; the nested node's repo is only
+    // visible nested under the container.
+    let top_repo_nodes: Vec<&str> = overview
+        .nodes
+        .iter()
+        .filter(|n| n.repos.is_some())
+        .map(|n| n.node_id.as_str())
+        .collect();
+    assert_eq!(top_repo_nodes, vec!["edger"]);
+}
+
+#[test]
+fn render_view_projects_summary_badges_and_per_host_sections() {
+    let mut store = FleetStore::new();
+    store.apply_topology_snapshot(
+        &[
+            NodeRef {
+                node_id: "edger".into(),
+                links: vec!["stable".into()],
+            },
+            NodeRef {
+                node_id: "sora".into(),
+                links: vec!["stable".into()],
+            },
+        ],
+        100,
+    );
+    store.apply_fleet_event(
+        "fleet.edger.repo",
+        &repo_payload(vec![repo_status("tsui", true)]),
+        100,
+        true,
+    );
+    store.apply_fleet_event("fleet.edger.nix", &nix_payload(&nix_status(36)), 100, true);
+    store.apply_fleet_event(
+        "fleet.edger.incus",
+        &incus_payload(vec![container(
+            "yolo",
+            ContainerState::Running,
+            ContainerKind::NixOS,
+            Some("edger-yolo"),
+        )]),
+        100,
+        true,
+    );
+    store.apply_fleet_event("fleet.sora.nix", &nix_payload(&nix_status(3)), 100, true);
+    store.apply_topology_event(&TopologyChange::NodeDisconnected("sora".into()));
+
+    let overview = store.overview();
+    let view = render_view(&overview);
+
+    // Summary badges: online/offline/dirty/containers.
+    let summary_badges: Vec<(&str, StatusTone)> = view
+        .sections
+        .iter()
+        .flat_map(|s| s.blocks.iter())
+        .filter_map(|b| match b {
+            Block::Badge(badge) => Some((badge.label.as_str(), badge.tone)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        summary_badges
+            .iter()
+            .any(|(label, _)| label.contains("online")),
+        "summary has an online badge: {summary_badges:?}"
+    );
+    assert!(
+        summary_badges
+            .iter()
+            .any(|(label, _)| label.contains("offline")),
+        "summary has an offline badge: {summary_badges:?}"
+    );
+    assert!(
+        summary_badges
+            .iter()
+            .any(|(label, tone)| *tone == StatusTone::Warn && label.contains("dirty")),
+        "summary has a warn dirty badge: {summary_badges:?}"
+    );
+    assert!(
+        summary_badges
+            .iter()
+            .any(|(label, _)| label.contains("container")),
+        "summary has a containers badge: {summary_badges:?}"
+    );
+
+    let edger_section = view
+        .sections
+        .iter()
+        .find(|s| s.title.contains("edger"))
+        .expect("edger section rendered");
+    let has_repo_table = edger_section.blocks.iter().any(|b| {
+        matches!(b, Block::Table(t) if t.rows.iter().any(|r| r.cells.iter().any(|c| c.value == "tsui")))
+    });
+    assert!(has_repo_table, "edger section renders the repos table");
+    let has_nix_kv = edger_section.blocks.iter().any(|b| match b {
+        Block::KeyValue(kv) => kv.key.contains("generation"),
+        _ => false,
+    });
+    assert!(
+        has_nix_kv,
+        "edger section renders nix generation key-values"
+    );
+    let has_container_table = edger_section.blocks.iter().any(|b| {
+        matches!(b, Block::Table(t) if t.rows.iter().any(|r| r.cells.iter().any(|c| c.value.contains("yolo"))))
+    });
+    assert!(
+        has_container_table,
+        "edger section renders nested incus table"
+    );
+
+    let sora_section = view
+        .sections
+        .iter()
+        .find(|s| s.title.contains("sora"))
+        .expect("offline sora still rendered");
+    assert!(
+        sora_section.blocks.iter().any(|b| matches!(b, Block::Badge(badge) if badge.tone == StatusTone::Danger || badge.label.to_lowercase().contains("offline"))),
+        "offline node shows an offline badge"
+    );
+}
+
+#[test]
+fn stale_nodes_lists_offline_nodes_and_view_default_is_empty() {
+    let mut store = FleetStore::new();
+    store.apply_topology_snapshot(
+        &[NodeRef {
+            node_id: "sora".into(),
+            links: vec!["stable".into()],
+        }],
+        1_000,
+    );
+    store.apply_topology_event(&TopologyChange::NodeDisconnected("sora".into()));
+    let overview = store.overview();
+    let stale: Vec<&NodeOverview> = stale_nodes(&overview.nodes, NOW);
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].node_id, "sora");
+
+    let view = View::default();
+    assert!(view.sections.is_empty());
+}
