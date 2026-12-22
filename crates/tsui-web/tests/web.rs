@@ -208,6 +208,17 @@ async fn http_server_serves_root_json_healthz_and_404() {
         "unknown path 404: {missing}"
     );
 
+    // Non-GET requests are refused with 405, even for a valid path.
+    let post = raw_request(
+        addr,
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        post.starts_with("HTTP/1.1 405"),
+        "non-GET must be 405: {post}"
+    );
+
     server.abort();
 }
 

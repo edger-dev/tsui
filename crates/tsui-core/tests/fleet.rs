@@ -390,6 +390,158 @@ fn render_view_projects_summary_badges_and_per_host_sections() {
 }
 
 #[test]
+fn empty_payload_delete_prunes_an_offline_node_with_no_remaining_cells() {
+    let mut store = FleetStore::new();
+
+    // Deleting a cell for an unknown node must not create a brand-new node.
+    store.apply_fleet_event("fleet.ghost.repo", &[], 50, false);
+    assert!(
+        store.node_ids().is_empty(),
+        "deleting an unknown node's cell must not insert the node: {:?}",
+        store.node_ids()
+    );
+
+    // An offline node whose only retained cell is deleted is pruned from the
+    // overview entirely instead of lingering as an empty entry.
+    store.apply_topology_snapshot(
+        &[
+            NodeRef {
+                node_id: "sora".into(),
+                links: vec!["stable".into()],
+            },
+            NodeRef {
+                node_id: "edger".into(),
+                links: vec!["stable".into()],
+            },
+        ],
+        1_000,
+    );
+    store.apply_fleet_event("fleet.sora.nix", &nix_payload(&nix_status(3)), 1_000, true);
+    store.apply_fleet_event(
+        "fleet.edger.repo",
+        &repo_payload(vec![repo_status("tsui", false)]),
+        1_000,
+        true,
+    );
+    store.apply_topology_event(&TopologyChange::NodeDisconnected("sora".into()));
+
+    // The node still has its snapshot while offline.
+    assert!(node(&store.overview(), "sora").nix.is_some());
+
+    store.apply_fleet_event("fleet.sora.nix", &[], 2_000, false);
+    let overview = store.overview();
+    let ids: Vec<&str> = overview.nodes.iter().map(|n| n.node_id.as_str()).collect();
+    assert!(
+        !ids.contains(&"sora"),
+        "pruned offline node must not linger in overview: {ids:?}"
+    );
+    assert!(ids.contains(&"edger"), "other nodes survive: {ids:?}");
+    assert!(store.node_state("sora").is_none(), "node state is pruned");
+    assert!(
+        ids.contains(&"edger"),
+        "online host with its repo cell survives"
+    );
+}
+
+#[test]
+fn overview_never_drops_both_hosts_of_a_mutual_self_node_id_cycle() {
+    let mut store = FleetStore::new();
+    store.apply_topology_snapshot(
+        &[
+            NodeRef {
+                node_id: "host-a".into(),
+                links: vec!["stable".into()],
+            },
+            NodeRef {
+                node_id: "host-b".into(),
+                links: vec!["stable".into()],
+            },
+        ],
+        100,
+    );
+    // host-a claims host-b as its container; host-b claims host-a right back.
+    store.apply_fleet_event(
+        "fleet.host-a.incus",
+        &incus_payload(vec![container(
+            "b-box",
+            ContainerState::Running,
+            ContainerKind::NixOS,
+            Some("host-b"),
+        )]),
+        100,
+        true,
+    );
+    store.apply_fleet_event(
+        "fleet.host-b.incus",
+        &incus_payload(vec![container(
+            "a-box",
+            ContainerState::Running,
+            ContainerKind::NixOS,
+            Some("host-a"),
+        )]),
+        100,
+        true,
+    );
+
+    let overview = store.overview();
+    let ids: Vec<&str> = overview.nodes.iter().map(|n| n.node_id.as_str()).collect();
+    assert!(
+        !ids.is_empty(),
+        "a self_node_id cycle must not drop both hosts from the top level"
+    );
+    assert!(
+        ids.len() <= 2 && ids.iter().all(|id| *id == "host-a" || *id == "host-b"),
+        "only the cycle's hosts are rendered at top level: {ids:?}"
+    );
+    // Count each node id across top level and nested entries: a node is
+    // rendered exactly once, never duplicated and never lost.
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for top in &overview.nodes {
+        *counts.entry(top.node_id.clone()).or_default() += 1;
+        if let Some(containers) = &top.incus {
+            for container in containers {
+                if let Some(nested) = &container.nested {
+                    *counts.entry(nested.node_id.clone()).or_default() += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        counts.get("host-a").copied(),
+        Some(1),
+        "host-a rendered exactly once: {counts:?}"
+    );
+    assert_eq!(
+        counts.get("host-b").copied(),
+        Some(1),
+        "host-b rendered exactly once: {counts:?}"
+    );
+}
+
+#[test]
+fn dotted_node_ids_parse_from_fleet_topics() {
+    let mut store = FleetStore::new();
+    assert!(store.apply_fleet_event(
+        "fleet.edger.eu-west.repo",
+        &repo_payload(vec![repo_status("tsui", false)]),
+        100,
+        true,
+    ));
+    let overview = store.overview();
+    let dotted = node(&overview, "edger.eu-west");
+    assert_eq!(
+        dotted
+            .repos
+            .as_ref()
+            .and_then(|r| r.first())
+            .map(|r| r.name.as_str()),
+        Some("tsui")
+    );
+    // The cell is the final segment; unknown suffixes are ignored.
+    assert!(!store.apply_fleet_event("fleet.edger.eu-west.other", b"x", 100, true));
+}
+
+#[test]
 fn stale_nodes_lists_offline_nodes_and_view_default_is_empty() {
     let mut store = FleetStore::new();
     store.apply_topology_snapshot(

@@ -252,6 +252,13 @@ impl FleetStore {
         let Some((node_id, cell)) = parse_fleet_topic(topic) else {
             return false;
         };
+
+        // A delete for a node we have never seen must not materialise a new
+        // node: nothing is there to clear.
+        if payload.is_empty() && !self.nodes.contains_key(node_id) {
+            return true;
+        }
+
         let state = self.nodes.entry(node_id.to_string()).or_default();
         let entry = state.cells.entry(cell).or_default();
 
@@ -263,6 +270,9 @@ impl FleetStore {
             }
             entry.decode_error = None;
             stamp(&mut state.last_seen_unix_ms, ts_unix_ms);
+            // Bring an offline node back to nothing once its last snapshot is
+            // gone: no cells to render means no node to show.
+            self.prune_if_empty(node_id);
             return true;
         }
 
@@ -290,6 +300,22 @@ impl FleetStore {
         true
     }
 
+    /// Remove a node that is offline and has no cell snapshot or decode error
+    /// left to show.
+    ///
+    /// Cancellation of the map entry is checked by re-reading the node after
+    /// every mutation, so a node with any remaining cell (or one that is still
+    /// online) is kept.
+    fn prune_if_empty(&mut self, node_id: &str) {
+        let Some(state) = self.nodes.get(node_id) else {
+            return;
+        };
+        let empty = !state.online && state.cells.values().all(|cell| !cell.is_present());
+        if empty {
+            self.nodes.remove(node_id);
+        }
+    }
+
     /// Build the correlated fleet overview: top-level hosts plus nested
     /// container nodes.
     ///
@@ -297,9 +323,16 @@ impl FleetStore {
     /// to that container and removed from the top-level list, so a dev/agent
     /// container is never shown twice.
     pub fn overview(&self) -> FleetOverview {
-        // Child node id -> host node id that names it in a container.
+        // Child node id -> host node id that names it in a container. A host
+        // that is itself claimed as a child never claims someone in turn: that
+        // keeps a mutual `self_node_id` cycle from hiding both nodes from the
+        // top-level list. Nodes are visited in sorted order, so the decision is
+        // deterministic.
         let mut child_map: BTreeMap<String, String> = BTreeMap::new();
         for (host_id, state) in &self.nodes {
+            if child_map.contains_key(host_id) {
+                continue;
+            }
             if let Some(cell) = state.cells.get(&CellKind::Incus)
                 && let Some(containers) = &cell.incus
             {

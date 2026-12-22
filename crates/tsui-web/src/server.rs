@@ -63,8 +63,21 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ConsoleState>) {
     };
 
     let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-    let target = request_target(&head);
-    match target.as_deref() {
+    let Some((method, target)) = request_line(&head) else {
+        let _ = write_response(&mut stream, 400, "text/plain; charset=utf-8", "bad request").await;
+        return;
+    };
+    if method != "GET" {
+        let _ = write_response(
+            &mut stream,
+            405,
+            "text/plain; charset=utf-8",
+            "method not allowed",
+        )
+        .await;
+        return;
+    }
+    match Some(target.as_str()) {
         Some("/") => {
             let html = {
                 let store = state.store.read().await;
@@ -98,14 +111,17 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
         .map(|pos| pos + 4)
 }
 
-/// Extract the request target from the request line (`GET <target> HTTP/1.1`).
-fn request_target(head: &str) -> Option<String> {
+/// Extract the method and request target from the request line
+/// (`GET <target> HTTP/1.1`), stripping any query string from the target.
+fn request_line(head: &str) -> Option<(String, String)> {
     let line = head.lines().next()?;
     let mut parts = line.split_whitespace();
-    let _method = parts.next()?;
+    let method = parts.next()?;
     let target = parts.next()?;
-    // Strip any query string for routing.
-    Some(target.split('?').next().unwrap_or(target).to_string())
+    Some((
+        method.to_string(),
+        target.split('?').next().unwrap_or(target).to_string(),
+    ))
 }
 
 async fn write_response(
@@ -118,6 +134,7 @@ async fn write_response(
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         _ => "OK",
     };
     let response = format!(
