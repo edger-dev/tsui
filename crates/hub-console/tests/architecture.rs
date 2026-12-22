@@ -26,7 +26,10 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
             if matches!(name, "target" | ".git") {
                 continue;
             }
@@ -65,7 +68,11 @@ fn no_crate_depends_on_kudo() {
             .map(str::trim)
             .filter(|line| !line.starts_with('#'))
             .filter(|line| {
-                let key = line.split(['=', ' ']).next().unwrap_or_default().trim_matches('"');
+                let key = line
+                    .split(['=', ' '])
+                    .next()
+                    .unwrap_or_default()
+                    .trim_matches('"');
                 key == "kudo" || key.starts_with("kudo-") || key.starts_with("kudo_")
             })
             .map(str::to_string)

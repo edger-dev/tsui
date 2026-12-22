@@ -6,7 +6,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use moco_incus::schema::{ContainerKind, ContainerGenInfo, ContainerState, ContainerStatus, SnapshotInfo};
+use moco_incus::schema::{
+    ContainerGenInfo, ContainerKind, ContainerState, ContainerStatus, SnapshotInfo,
+};
 use moco_incus::wire::StatusReply as IncusReply;
 use moco_nix::schema::{GenInfo, NixStatus, Platform};
 use moco_repo::schema::RepoStatus;
@@ -49,7 +51,9 @@ pub fn nix_status(generation: u64) -> NixStatus {
         system: Some(GenInfo {
             generation,
             label: format!("nixos-system-edger-{generation}"),
-            store_path: format!("/nix/store/00000000000000000000000000000000-nixos-system-{generation}"),
+            store_path: format!(
+                "/nix/store/00000000000000000000000000000000-nixos-system-{generation}"
+            ),
             activated_at: Some(1_700_000_000),
             rev: Some("deadbeef".to_string()),
         }),

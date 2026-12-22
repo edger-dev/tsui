@@ -59,7 +59,10 @@ fn render_html_escapes_every_untrusted_value() {
     assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
     assert!(html.contains("&quot;quoted&quot;"), "double quotes escaped");
     assert!(html.contains("&#39;single&#39;"), "single quotes escaped");
-    assert!(html.contains("a &amp; b &gt; c"), "ampersands and > escaped");
+    assert!(
+        html.contains("a &amp; b &gt; c"),
+        "ampersands and > escaped"
+    );
     assert!(html.contains("&lt;b&gt;bold&lt;/b&gt;"));
 }
 
@@ -79,10 +82,7 @@ fn render_html_shows_structure_badges_and_values() {
                     caption: "Repos".into(),
                     columns: vec!["name".into(), "dirty".into()],
                     rows: vec![Row {
-                        cells: vec![
-                            Cell::plain("tsui"),
-                            Cell::toned("dirty", StatusTone::Warn),
-                        ],
+                        cells: vec![Cell::plain("tsui"), Cell::toned("dirty", StatusTone::Warn)],
                     }],
                 }),
             ],
@@ -130,24 +130,47 @@ async fn http_server_serves_root_json_healthz_and_404() {
     };
     let server = tokio::spawn(serve(listener, state));
 
-    // `/` renders the stored view.
+    // `/` renders the stored view (a node with a repo table).
+    store.write().await.apply_topology_snapshot(
+        &[tsui_core::fleet::NodeRef {
+            node_id: "edger".into(),
+            links: vec!["stable".into()],
+        }],
+        100,
+    );
+    let repo_payload = {
+        use moco_repo::schema::RepoStatus;
+        moco_repo::wire::encode(&moco_repo::wire::StatusReply {
+            repos: vec![RepoStatus {
+                name: "tsui".into(),
+                path: "/work/tsui".into(),
+                branch: "main".into(),
+                head_sha: "abc1234".into(),
+                head_subject: "work".into(),
+                head_ts: 1,
+                dirty: false,
+                ahead: 0,
+                behind: 0,
+                auto_sync: false,
+                last_error: None,
+            }],
+        })
+        .expect("encode repo")
+    };
     store
         .write()
         .await
-        .apply_topology_snapshot(
-            &[tsui_core::fleet::NodeRef {
-                node_id: "edger".into(),
-                links: vec!["stable".into()],
-            }],
-            100,
-        );
+        .apply_fleet_event("fleet.edger.repo", &repo_payload, 100, true);
     let root = raw_request(
         addr,
         "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
     .await;
     assert!(root.starts_with("HTTP/1.1 200"), "root status: {root}");
-    assert!(root.contains("content-type: text/html; charset=utf-8") || root.contains("Content-Type: text/html; charset=utf-8"));
+    assert!(
+        root.contains("content-type: text/html; charset=utf-8")
+            || root.contains("Content-Type: text/html; charset=utf-8")
+    );
     assert!(root.contains("<table>"), "root body renders the view");
     assert!(root.contains("edger"), "stored node visible");
 
@@ -180,7 +203,10 @@ async fn http_server_serves_root_json_healthz_and_404() {
         "GET /nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
     .await;
-    assert!(missing.starts_with("HTTP/1.1 404"), "unknown path 404: {missing}");
+    assert!(
+        missing.starts_with("HTTP/1.1 404"),
+        "unknown path 404: {missing}"
+    );
 
     server.abort();
 }
@@ -215,7 +241,10 @@ async fn events_route_streams_sse_headers_and_refreshes_on_update() {
     let mut seen = String::from_utf8_lossy(&buf[..n]).into_owned();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !seen.contains("event: refresh") {
-        assert!(tokio::time::Instant::now() < deadline, "no refresh event: {seen}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no refresh event: {seen}"
+        );
         let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
             .await
             .expect("read in time")

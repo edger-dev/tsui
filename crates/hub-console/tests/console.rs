@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hub::{HubListener, ServedHub};
-use hub_protocol::service::ConsumerApiClient;
 use hub_protocol::HubEvent;
+use hub_protocol::service::ConsumerApiClient;
 use moco_incus::schema::{ContainerGenInfo, ContainerKind, ContainerState, ContainerStatus};
 use moco_incus::wire::StatusReply as IncusReply;
 use moco_nix::schema::{GenInfo, NixStatus, Platform};
@@ -193,16 +193,12 @@ async fn console_renders_fleet_from_in_process_hub() {
         updates.clone(),
     ));
 
-    // Wait for the console subscriber to replay every retained fleet snapshot.
+    // Wait for the console subscriber to replay the retained fleet snapshots
+    // (sora is published last, so its arrival means all replays landed before
+    // the topology seed below overwrites presence).
     eventually(|| {
         let store = Arc::clone(&store);
-        async move {
-            let s = store.read().await;
-            let overview = s.overview();
-            let has = |id: &str| overview.nodes.iter().any(|n| n.node_id == id);
-            has("edger") && has("edger-yolo") && has("sora")
-                && s.node_state("edger").is_some_and(|n| n.cells.contains_key(&tsui_core::fleet::CellKind::Nix))
-        }
+        async move { store.read().await.node_state("sora").is_some() }
     })
     .await;
 
@@ -264,7 +260,10 @@ async fn console_renders_fleet_from_in_process_hub() {
         .iter()
         .find(|c| c["name"] == "proxy")
         .expect("proxy entry");
-    assert!(proxy["nested"].is_null(), "service container has no nested node");
+    assert!(
+        proxy["nested"].is_null(),
+        "service container has no nested node"
+    );
     let sora = nodes
         .iter()
         .find(|n| n["node_id"] == "sora")

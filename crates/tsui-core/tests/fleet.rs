@@ -105,9 +105,15 @@ fn undecodable_payload_records_decode_error_without_disturbing_other_cells() {
 
     let overview = store.overview();
     let edger = node(&overview, "edger");
-    assert!(edger.repos.is_some(), "healthy repos survive a broken sibling");
+    assert!(
+        edger.repos.is_some(),
+        "healthy repos survive a broken sibling"
+    );
     assert!(edger.nix.is_none(), "broken nix payload is not stored");
-    let error = edger.decode_error.as_deref().expect("decode error recorded");
+    let error = edger
+        .decode_error
+        .as_deref()
+        .expect("decode error recorded");
     assert!(!error.is_empty());
     let state = store.node_state("edger").expect("edger tracked");
     let recorded = state
@@ -154,7 +160,12 @@ fn topology_snapshot_and_events_track_online_links_and_last_seen() {
     assert_eq!(pc.last_seen_unix_ms, Some(1_000));
 
     // edger's snapshot is retained even after it disconnects.
-    store.apply_fleet_event("fleet.edger.nix", &nix_payload(&nix_status(7)), 2_000, false);
+    store.apply_fleet_event(
+        "fleet.edger.nix",
+        &nix_payload(&nix_status(7)),
+        2_000,
+        false,
+    );
     store.apply_topology_event(&TopologyChange::NodeDisconnected("edger".into()));
     let edger = store.node_state("edger").expect("edger tracked");
     assert!(!edger.online);
