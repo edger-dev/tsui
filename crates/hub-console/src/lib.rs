@@ -1,12 +1,243 @@
-//! STUB hub-console library (tests commit).
-use std::sync::Arc;
-use tokio::sync::{RwLock, broadcast};
-use tsui_core::fleet::FleetStore;
+//! `hub-console` — the read-only fleet console: dials `hub` as a
+//! `ConsumerApiClient`, follows `fleet.` retained events and topology, and
+//! feeds a shared [`FleetStore`] rendered by `tsui-web`.
+//!
+//! Zero `kudo` dependency.
+//!
+//! implements: 37ef18047916b2072666d2d3fd6265987957ef748049a99ba17e022ab3a85e8f@37ef18047916b2072666d2d3fd6265987957ef748049a99ba17e022ab3a85e8f
+//! task: 864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4@864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4
 
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use hub_protocol::service::ConsumerApiClient;
+use hub_protocol::{HubEvent, TopologyEvent as HubTopologyEvent, TopologySnapshot};
+use tokio::net::TcpStream;
+use tokio::sync::{RwLock, broadcast};
+use tsui_core::fleet::{FleetStore, NodeRef, TopologyChange};
+
+/// Environment configuration for the console binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// Hub address (`HUB_ADDR`, required), e.g. `127.0.0.1:15400` or
+    /// `tcp://127.0.0.1:15400`.
+    pub hub_addr: String,
+    /// Optional `HUB_AUTH_TOKEN`.
+    pub auth_token: Option<String>,
+    /// Listen address (`HUB_CONSOLE_LISTEN`, default `127.0.0.1:8090`).
+    pub listen: String,
+}
+
+/// Default listen address when `HUB_CONSOLE_LISTEN` is unset.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:8090";
+
+impl Config {
+    /// Load configuration from a lookup function (environment).
+    ///
+    /// Returns a descriptive error string when `HUB_ADDR` is missing.
+    pub fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let hub_addr = lookup("HUB_ADDR")
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| "HUB_ADDR is required (e.g. 127.0.0.1:15400)".to_string())?;
+        let listen = lookup("HUB_CONSOLE_LISTEN")
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_LISTEN.to_string());
+        let auth_token = lookup("HUB_AUTH_TOKEN").filter(|v| !v.trim().is_empty());
+        Ok(Self {
+            hub_addr,
+            auth_token,
+            listen,
+        })
+    }
+}
+
+/// Strip an optional `tcp://` scheme from an address so `TcpStream::connect`
+/// accepts either form.
+pub fn dial_addr(hub_addr: &str) -> &str {
+    hub_addr.strip_prefix("tcp://").unwrap_or(hub_addr)
+}
+
+/// Current time in Unix milliseconds (0 if the clock is before the epoch).
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Connect to `hub` over TCP and open one `ConsumerApiClient` lane.
+pub async fn connect_consumer(hub_addr: &str) -> Result<ConsumerApiClient, String> {
+    let socket = TcpStream::connect(dial_addr(hub_addr))
+        .await
+        .map_err(|e| format!("connect {hub_addr}: {e}"))?;
+    let connection = vox::initiator_on(vox::transport::tcp::StreamLink::tcp(socket))
+        .establish_connection()
+        .await
+        .map_err(|e| format!("establish {hub_addr}: {e:?}"))?;
+    connection
+        .open_lane()
+        .await
+        .map_err(|e| format!("open ConsumerApi lane: {e:?}"))
+}
+
+/// Convert one hub topology event into the `tsui-core` topology change.
+pub fn topology_change(event: &HubTopologyEvent) -> TopologyChange {
+    match event {
+        HubTopologyEvent::NodeConnected(info) => TopologyChange::NodeConnected(node_ref(info)),
+        HubTopologyEvent::NodeDisconnected(node) => {
+            TopologyChange::NodeDisconnected(node.0.clone())
+        }
+        HubTopologyEvent::LinkConnected(node, link) => TopologyChange::LinkConnected {
+            node_id: node.0.clone(),
+            link: link.link.0.clone(),
+        },
+        HubTopologyEvent::LinkDisconnected(node_link) => TopologyChange::LinkDisconnected {
+            node_id: node_link.node.0.clone(),
+            link: node_link.link.0.clone(),
+        },
+    }
+}
+
+fn node_ref(info: &hub_protocol::NodeInfo) -> NodeRef {
+    NodeRef {
+        node_id: info.node.0.clone(),
+        links: info
+            .links
+            .iter()
+            .map(|l| l.link.0.clone())
+            .collect::<Vec<_>>(),
+    }
+}
+
+/// Convert a topology snapshot into node refs for the store.
+pub fn snapshot_refs(snapshot: &TopologySnapshot) -> Vec<NodeRef> {
+    snapshot.nodes.iter().map(node_ref).collect()
+}
+
+/// Apply one hub event directly to the store (returns whether the topic was a
+/// known fleet cell).
+pub fn apply_event(store: &mut FleetStore, event: &HubEvent) -> bool {
+    store.apply_fleet_event(
+        &event.topic,
+        &event.payload,
+        event.ts_unix_ms,
+        event.retained,
+    )
+}
+
+/// Publish a refresh notification on the broadcast channel (ignores no
+/// receivers).
+pub fn notify(updates: &broadcast::Sender<()>) {
+    let _ = updates.send(());
+}
+
+/// The long-lived subscriber: connect, authenticate, ingest topology and
+/// `fleet.` events into `store`, reconnecting with backoff when the hub link
+/// drops.
+///
+/// Never returns; abort the task to stop it.
 pub async fn run_subscriber(
-    _hub_addr: String,
-    _auth_token: Option<String>,
-    _store: Arc<RwLock<FleetStore>>,
-    _updates: broadcast::Sender<()>,
+    hub_addr: String,
+    auth_token: Option<String>,
+    store: Arc<RwLock<FleetStore>>,
+    updates: broadcast::Sender<()>,
 ) {
+    let mut failures: u32 = 0;
+    loop {
+        let outcome =
+            connect_and_subscribe(&hub_addr, auth_token.as_deref(), &store, &updates).await;
+        match outcome {
+            Ok(()) => {
+                failures = 0;
+                eprintln!("hub-console: hub connection closed; reconnecting");
+            }
+            Err(err) => {
+                failures = failures.saturating_add(1);
+                eprintln!("hub-console: {err}; reconnecting");
+            }
+        }
+        let delay = backoff_delay(failures);
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// Backoff schedule for reconnects: 200ms doubling to a 5s ceiling.
+pub fn backoff_delay(failures: u32) -> Duration {
+    let millis = 200u64.saturating_mul(1u64 << failures.min(5));
+    Duration::from_millis(millis.min(5_000))
+}
+
+async fn connect_and_subscribe(
+    hub_addr: &str,
+    auth_token: Option<&str>,
+    store: &Arc<RwLock<FleetStore>>,
+    updates: &broadcast::Sender<()>,
+) -> Result<(), String> {
+    let client = connect_consumer(hub_addr).await?;
+    if let Some(token) = auth_token {
+        client
+            .authenticate(token.to_string())
+            .await
+            .map_err(|e| format!("authenticate: {e:?}"))?;
+    }
+
+    // Initial topology snapshot.
+    let snapshot = client
+        .topology()
+        .await
+        .map_err(|e| format!("topology: {e:?}"))?;
+    {
+        let mut s = store.write().await;
+        s.apply_topology_snapshot(&snapshot_refs(&snapshot), now_unix_ms());
+    }
+    notify(updates);
+
+    // Live topology tail, owned by a per-connection task that ends with it.
+    let (topo_tx, mut topo_rx) = vox::channel::<HubTopologyEvent>();
+    {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let _ = client.subscribe_topology(topo_tx).await;
+        });
+    }
+    let topology_task = {
+        let store = Arc::clone(store);
+        let updates = updates.clone();
+        tokio::spawn(async move {
+            while let Some(event) = recv_vox(&mut topo_rx).await {
+                let mut s = store.write().await;
+                s.apply_topology_event(&topology_change(&event));
+                drop(s);
+                notify(&updates);
+            }
+        })
+    };
+
+    // Fleet retained events, drained inline so the reconnect loop owns the
+    // subscription for this connection's lifetime.
+    let (fleet_tx, mut fleet_rx) = vox::channel::<HubEvent>();
+    {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let _ = client
+                .subscribe_events("fleet.".to_string(), fleet_tx)
+                .await;
+        });
+    }
+    while let Some(event) = recv_vox(&mut fleet_rx).await {
+        let mut s = store.write().await;
+        apply_event(&mut s, &event);
+        drop(s);
+        notify(updates);
+    }
+    topology_task.abort();
+    // The fleet subscription ended: return so the caller reconnects.
+    Ok(())
+}
+
+async fn recv_vox<T: facet::Facet<'static>>(rx: &mut vox::Rx<T>) -> Option<T> {
+    let got = rx.recv().await.ok()??;
+    let mut slot = None;
+    let _ = got.map(|value| slot = Some(value));
+    slot
 }

@@ -12,6 +12,7 @@ tsui-core = { path = "../tsui-core" }
 tsui-web = { path = "../tsui-web" }
 hub-protocol = { workspace = true }
 vox = { workspace = true }
+facet = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
