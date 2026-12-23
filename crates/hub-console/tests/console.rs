@@ -176,10 +176,7 @@ async fn console_renders_fleet_from_in_process_hub() {
     // ── start hub-console's subscriber + HTTP server ──────────────────────────
     let store = Arc::new(tokio::sync::RwLock::new(FleetStore::new()));
     let (updates, _rx) = tokio::sync::broadcast::channel(64);
-    let state = ConsoleState {
-        store: Arc::clone(&store),
-        updates: updates.clone(),
-    };
+    let state = ConsoleState::new(Arc::clone(&store), updates.clone());
     let console_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind console");
@@ -283,4 +280,468 @@ async fn console_renders_fleet_from_in_process_hub() {
     assert!(html.contains("tsui"), "repo rendered");
 
     subscriber.abort();
+}
+
+struct TestTempDir(std::path::PathBuf);
+
+impl TestTempDir {
+    fn new(prefix: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "tsui-console-test-{prefix}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_git(cwd: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+async fn post_json(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.expect("connect console");
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write post request");
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        stream.read_to_string(&mut response),
+    )
+    .await
+    .expect("post response in time")
+    .expect("read post response");
+    response
+}
+
+fn json_body(raw: &str) -> serde_json::Value {
+    let body = raw.split("\r\n\r\n").nth(1).expect("http body");
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("invalid json ({e}): {raw}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn console_executes_actions_and_streams_job_logs_end_to_end() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use hub_protocol::{LinkLabel, NodeId};
+    use moco_hub::{
+        FleetStatusPublisher, JobConnector, NixConnector, RepoConnector, SharedConnector,
+        status_trigger_channel,
+    };
+    use moco_job::JobRegistry;
+    use moco_nix::{NixCommands, NixConfig, NixEngine};
+    use moco_repo::{RepoConfig, RepoEngine};
+    use node::{Connectors, HubEndpoint, NodeConfig};
+
+    let tmp = TestTempDir::new("e2e-actions");
+
+    // 1. Bare git remote + local repo on main, plus a peer that pushes a commit.
+    let bare = tmp.path().join("remote.git");
+    let local = tmp.path().join("moco");
+    std::fs::create_dir(&bare).expect("mkdir bare");
+    run_git(&bare, &["init", "--bare", "--initial-branch=main"]);
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            bare.to_str().expect("utf8"),
+            local.to_str().expect("utf8"),
+        ],
+    );
+    run_git(&local, &["checkout", "-B", "main"]);
+    std::fs::write(local.join("README.md"), "v1\n").expect("write readme");
+    run_git(&local, &["add", "README.md"]);
+    run_git(&local, &["commit", "-m", "initial commit"]);
+    run_git(&local, &["push", "-u", "origin", "main"]);
+
+    let peer = tmp.path().join("peer");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            bare.to_str().expect("utf8"),
+            peer.to_str().expect("utf8"),
+        ],
+    );
+    std::fs::write(peer.join("slice3.txt"), "synced\n").expect("write slice3");
+    run_git(&peer, &["add", "slice3.txt"]);
+    run_git(&peer, &["commit", "-m", "slice 3b commit"]);
+    let expected_sha = run_git(&peer, &["rev-parse", "HEAD"]);
+    run_git(&peer, &["push", "origin", "main"]);
+
+    // 2. Fake Nix build/switch scripts: switch creates a sentinel file so we
+    //    prove `dry_build_only: true` never runs switch.
+    let sys_profiles = tmp.path().join("nix-profiles");
+    std::fs::create_dir(&sys_profiles).expect("mkdir profiles");
+    let store_path =
+        "/nix/store/wygfia4srpscy67q3ih1dn5n1b4gbqwl-nixos-system-test-27.05.20261209.a349d4b";
+    let current_system = tmp.path().join("current-system");
+    symlink(store_path, &current_system).expect("symlink current");
+    symlink(store_path, sys_profiles.join("system-36-link")).expect("symlink 36");
+
+    let fake_build = tmp.path().join("fake-nix-build.sh");
+    std::fs::write(&fake_build, "#!/bin/sh\necho fake-nix-build-ok\n").expect("write build");
+    std::fs::set_permissions(&fake_build, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod build");
+
+    let switch_sentinel = tmp.path().join("switch-ran");
+    let fake_switch = tmp.path().join("fake-nix-switch.sh");
+    std::fs::write(
+        &fake_switch,
+        format!(
+            "#!/bin/sh\ntouch '{}'\necho fake-nix-switch-ran\n",
+            switch_sentinel.display()
+        ),
+    )
+    .expect("write switch");
+    std::fs::set_permissions(&fake_switch, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod switch");
+
+    // 3. Real moco engines backed by an ungoverned JobRegistry.
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let repo_engine = Arc::new(
+        RepoEngine::new(vec![RepoConfig {
+            name: "moco".into(),
+            path: local.to_string_lossy().into_owned(),
+            branch: "main".into(),
+            auto_sync: false,
+        }])
+        .with_jobs(Arc::clone(&jobs)),
+    );
+    let nix_engine = Arc::new(
+        NixEngine::new(NixConfig {
+            platform: Platform::NixOS,
+            current_system: Some(current_system),
+            system_profiles_dir: Some(sys_profiles),
+            home_manager_profile: None,
+            auto_update: false,
+            flake_repo: None,
+            commands: Some(NixCommands {
+                system_build: vec![fake_build.to_string_lossy().into_owned()],
+                system_switch: vec![fake_switch.to_string_lossy().into_owned()],
+                home_manager_build: vec![],
+                home_manager_switch: vec![],
+            }),
+            ..Default::default()
+        })
+        .with_jobs(Arc::clone(&jobs)),
+    );
+
+    // 4. Spin up in-process ServedHub + real moco-hub node.
+    let hub_listener = HubListener::bind("127.0.0.1:0").await.expect("bind hub");
+    let hub_addr = hub_listener.local_addr().to_string();
+    let hub_task = tokio::spawn(hub_listener.serve(ServedHub::new()));
+
+    let (trigger, mut trigger_rx) = status_trigger_channel();
+    let repo_conn: Arc<dyn node::connector::Connector> =
+        Arc::new(RepoConnector::new("repo-0", repo_engine).with_status_trigger(trigger.clone()));
+    let nix_conn: Arc<dyn node::connector::Connector> =
+        Arc::new(NixConnector::new("nix-0", nix_engine).with_status_trigger(trigger));
+
+    let mut connectors = Connectors::new();
+    connectors.register(Box::new(SharedConnector(Arc::clone(&repo_conn))));
+    connectors.register(Box::new(SharedConnector(Arc::clone(&nix_conn))));
+    connectors.register(Box::new(JobConnector::new("jobs-0", Arc::clone(&jobs))));
+    let descriptors = connectors.descriptors();
+    let connectors = Arc::new(connectors);
+
+    let node_id = "fleet-e2e";
+    let publisher = Arc::new(
+        FleetStatusPublisher::new(node_id)
+            .with_cell("repo", Arc::clone(&repo_conn))
+            .with_cell("nix", Arc::clone(&nix_conn)),
+    );
+
+    let endpoint = HubEndpoint(format!("tcp://{hub_addr}"));
+    let node_cfg = NodeConfig::new(
+        NodeId(node_id.to_string()),
+        LinkLabel::stable(),
+        Some(endpoint.clone()),
+        descriptors,
+        "0.1.0-dev".to_string(),
+    )
+    .expect("node config");
+
+    let link = node::tcp::dial(&endpoint)
+        .await
+        .expect("dial hub")
+        .expect("connected");
+    let node_connection = node::serve_and_register_with(link, &node_cfg, Arc::clone(&connectors))
+        .await
+        .expect("register node");
+
+    let pub_conn = node_connection.clone();
+    let pub_cfg = node_cfg.clone();
+    let pub_task = tokio::spawn(async move {
+        moco_hub::run_connected_session(
+            &pub_conn,
+            &pub_cfg,
+            &publisher,
+            Duration::from_secs(60),
+            &mut trigger_rx,
+        )
+        .await
+    });
+
+    // 5. Start hub-console subscriber + HubActionHandler + tsui-web server.
+    let store = Arc::new(tokio::sync::RwLock::new(FleetStore::new()));
+    let (updates, _rx) = tokio::sync::broadcast::channel(64);
+    let shared_client: hub_console::SharedHubClient = Arc::new(tokio::sync::RwLock::new(None));
+    let action_handler = Arc::new(hub_console::HubActionHandler::new(Arc::clone(
+        &shared_client,
+    )));
+    let state = ConsoleState::with_actions(Arc::clone(&store), updates.clone(), action_handler);
+
+    let console_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind console");
+    let console_addr = console_listener.local_addr().expect("console addr");
+    let console_server = tokio::spawn(tsui_web::serve(console_listener, state));
+
+    let subscriber = tokio::spawn(hub_console::run_subscriber_with_client(
+        hub_addr.clone(),
+        None,
+        Arc::clone(&store),
+        updates.clone(),
+        Arc::clone(&shared_client),
+    ));
+
+    // Wait until initial retained repo + nix snapshots and the shared hub client are ready.
+    eventually(|| {
+        let store = Arc::clone(&store);
+        let shared_client = Arc::clone(&shared_client);
+        async move {
+            let client_ready = shared_client.read().await.is_some();
+            let s = store.read().await;
+            let has_both = s.node_state(node_id).is_some_and(|n| {
+                n.online
+                    && n.cells
+                        .get(&tsui_core::fleet::CellKind::Repo)
+                        .and_then(|c| c.repos.as_ref())
+                        .is_some()
+                    && n.cells
+                        .get(&tsui_core::fleet::CellKind::Nix)
+                        .and_then(|c| c.nix.as_ref())
+                        .is_some()
+            });
+            client_ready && has_both
+        }
+    })
+    .await;
+
+    // ── A. POST /api/actions/fetch updates retained fleet.<node>.repo (behind == 1) ──
+    let fetch_res = post_json(
+        console_addr,
+        "/api/actions/fetch",
+        &format!(r#"{{"node":"{node_id}","name":"moco"}}"#),
+    )
+    .await;
+    assert!(
+        fetch_res.starts_with("HTTP/1.1 200"),
+        "fetch must succeed: {fetch_res}"
+    );
+    eventually(|| async {
+        let fleet = json_body(&get(console_addr, "/api/fleet.json").await);
+        fleet["nodes"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|n| n["node_id"] == node_id))
+            .and_then(|n| n["repos"][0]["behind"].as_u64())
+            == Some(1)
+    })
+    .await;
+
+    // ── B. POST /api/actions/sync -> job_id, tail logs to Done, fleet HEAD updated ──
+    let sync_res = post_json(
+        console_addr,
+        "/api/actions/sync",
+        &format!(r#"{{"node":"{node_id}","name":"moco"}}"#),
+    )
+    .await;
+    assert!(
+        sync_res.starts_with("HTTP/1.1 200"),
+        "sync must succeed: {sync_res}"
+    );
+    let sync_job_id = json_body(&sync_res)["job_id"]
+        .as_str()
+        .expect("sync job_id")
+        .to_string();
+
+    let mut offset = 0u64;
+    let mut sync_log = String::new();
+    let mut sync_status = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "sync job did not finish: status={sync_status} log={sync_log:?}"
+        );
+        let raw = get(
+            console_addr,
+            &format!("/api/jobs/{node_id}/{sync_job_id}/logs?offset={offset}"),
+        )
+        .await;
+        assert!(raw.starts_with("HTTP/1.1 200"), "logs: {raw}");
+        let chunk = json_body(&raw);
+        if let Some(t) = chunk["text"].as_str() {
+            sync_log.push_str(t);
+        }
+        offset = chunk["next_offset"].as_u64().unwrap_or(offset);
+        sync_status = chunk["status"].as_str().unwrap_or_default().to_string();
+        if chunk["terminal"].as_bool() == Some(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(sync_status, "Done", "sync job must end Done: {sync_log:?}");
+    assert!(
+        sync_log.contains("Fast-forward") || sync_log.contains("Updating"),
+        "sync log must carry real git output: {sync_log:?}"
+    );
+
+    eventually(|| {
+        let expected_sha = expected_sha.clone();
+        async move {
+            let fleet = json_body(&get(console_addr, "/api/fleet.json").await);
+            fleet["nodes"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|n| n["node_id"] == node_id))
+                .is_some_and(|n| {
+                    n["repos"][0]["head_sha"].as_str() == Some(expected_sha.as_str())
+                        && n["repos"][0]["behind"].as_u64() == Some(0)
+                })
+        }
+    })
+    .await;
+
+    // ── C. POST /api/actions/auto-update updates auto_update: true in /api/fleet.json ──
+    let toggle_res = post_json(
+        console_addr,
+        "/api/actions/auto-update",
+        &format!(r#"{{"node":"{node_id}","enabled":true}}"#),
+    )
+    .await;
+    assert!(
+        toggle_res.starts_with("HTTP/1.1 200"),
+        "auto-update must succeed: {toggle_res}"
+    );
+    eventually(|| async {
+        let fleet = json_body(&get(console_addr, "/api/fleet.json").await);
+        fleet["nodes"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|n| n["node_id"] == node_id))
+            .and_then(|n| n["nix"]["auto_update"].as_bool())
+            == Some(true)
+    })
+    .await;
+
+    // ── D. POST /api/actions/nix-update (dry_build_only: true) completes & skips switch ──
+    let nix_res = post_json(
+        console_addr,
+        "/api/actions/nix-update",
+        &format!(r#"{{"node":"{node_id}","scope":"system","dry_build_only":true}}"#),
+    )
+    .await;
+    assert!(
+        nix_res.starts_with("HTTP/1.1 200"),
+        "nix-update must succeed: {nix_res}"
+    );
+    let nix_job_id = json_body(&nix_res)["job_id"]
+        .as_str()
+        .expect("nix job_id")
+        .to_string();
+
+    let mut nix_offset = 0u64;
+    let mut nix_log = String::new();
+    let mut nix_status = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "nix dry build did not finish: status={nix_status} log={nix_log:?}"
+        );
+        let raw = get(
+            console_addr,
+            &format!("/api/jobs/{node_id}/{nix_job_id}/logs?offset={nix_offset}"),
+        )
+        .await;
+        assert!(raw.starts_with("HTTP/1.1 200"), "nix logs: {raw}");
+        let chunk = json_body(&raw);
+        if let Some(t) = chunk["text"].as_str() {
+            nix_log.push_str(t);
+        }
+        nix_offset = chunk["next_offset"].as_u64().unwrap_or(nix_offset);
+        nix_status = chunk["status"].as_str().unwrap_or_default().to_string();
+        if chunk["terminal"].as_bool() == Some(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        nix_status, "Done",
+        "nix dry build must end Done: {nix_log:?}"
+    );
+    assert!(
+        nix_log.contains("fake-nix-build-ok"),
+        "nix log must include build output: {nix_log:?}"
+    );
+    assert!(
+        !switch_sentinel.exists(),
+        "dry_build_only=true must NEVER execute switch"
+    );
+
+    // ── E. GET /api/jobs/<node> lists our jobs ──
+    let list_raw = get(console_addr, &format!("/api/jobs/{node_id}")).await;
+    assert!(
+        list_raw.starts_with("HTTP/1.1 200"),
+        "list jobs: {list_raw}"
+    );
+    let list_json = json_body(&list_raw);
+    let job_ids: Vec<&str> = list_json["jobs"]
+        .as_array()
+        .expect("jobs array")
+        .iter()
+        .filter_map(|j| j["id"].as_str())
+        .collect();
+    assert!(job_ids.contains(&sync_job_id.as_str()));
+    assert!(job_ids.contains(&nix_job_id.as_str()));
+
+    let _ = node_connection.shutdown();
+    pub_task.abort();
+    subscriber.abort();
+    console_server.abort();
+    hub_task.abort();
 }

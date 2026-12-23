@@ -152,3 +152,32 @@ fn no_mod_rs_in_src() {
         "modules must be foo.rs, never foo/mod.rs: {offenders:?}"
     );
 }
+
+#[test]
+fn tsui_core_and_tsui_web_do_not_depend_on_hub() {
+    for crate_name in ["tsui-core", "tsui-web"] {
+        let manifest = repo_root()
+            .join("crates")
+            .join(crate_name)
+            .join("Cargo.toml");
+        let text = fs::read_to_string(&manifest).expect("read manifest");
+        let offending: Vec<String> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with('#'))
+            .filter(|line| {
+                let key = line
+                    .split(['=', ' '])
+                    .next()
+                    .unwrap_or_default()
+                    .trim_matches('"');
+                key == "hub" || key == "hub-protocol" || key == "hub_protocol" || key == "node"
+            })
+            .map(str::to_string)
+            .collect();
+        assert!(
+            offending.is_empty(),
+            "{crate_name} must not depend on hub/hub-protocol/node: {offending:?}"
+        );
+    }
+}

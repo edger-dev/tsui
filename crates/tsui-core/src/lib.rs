@@ -14,4 +14,7 @@ pub use fleet::{
     CellKind, CellState, ContainerEntry, FleetOverview, FleetStore, NodeOverview, NodeRef,
     NodeState, TopologyChange, online_nodes, render_view, stale_nodes,
 };
-pub use ui::{Badge, Block, Cell, KeyValue, Row, Section, StatusTone, Table, View};
+pub use ui::{
+    ActionField, ActionFieldKind, ActionKind, ActionSpec, Badge, Block, Cell, KeyValue, Row,
+    Section, StatusTone, Table, View,
+};

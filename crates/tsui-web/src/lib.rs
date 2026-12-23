@@ -15,11 +15,18 @@
 //! implements: 37ef18047916b2072666d2d3fd6265987957ef748049a99ba17e022ab3a85e8f@37ef18047916b2072666d2d3fd6265987957ef748049a99ba17e022ab3a85e8f
 //! task: 864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4@864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4
 
+pub mod actions;
 pub mod html;
 pub mod server;
 
+pub use actions::{
+    ActionError, ActionHandler, AutoSyncReply, AutoSyncRequest, AutoUpdateReply, AutoUpdateRequest,
+    BoxFuture, FetchActionReply, FetchActionRequest, IncusRestoreRequest, IncusSnapshotRequest,
+    IncusUpdateRequest, JobKilled, JobListItem, JobListReply, JobLogChunk, JobStarted,
+    NixUpdateRequest, NixUpdateScope, ReadOnlyActions, SyncActionRequest,
+};
 pub use html::{escape, render_html};
-pub use server::{ConsoleState, serve};
+pub use server::{ConsoleState, MAX_BODY_BYTES, serve};
 
 /// Serialize a `FleetOverview` to JSON for `/api/fleet.json`.
 ///

@@ -15,14 +15,44 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, broadcast};
 use tsui_core::fleet::FleetStore;
 
+use crate::actions::{ActionHandler, ReadOnlyActions};
 use crate::{fleet_json, render_html};
 
-/// Shared state for the HTTP server: the fleet store and its update channel.
+/// Maximum accepted HTTP POST body size (64 KiB).
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// Shared state for the HTTP server: the fleet store, update channel, and action handler.
 pub struct ConsoleState {
     /// The current fleet state, updated by the hub subscriber.
     pub store: Arc<RwLock<FleetStore>>,
     /// Broadcast notifications whenever the store changes (SSE refresh).
     pub updates: broadcast::Sender<()>,
+    /// Handler invoked for fleet action and job log HTTP routes.
+    pub actions: Arc<dyn ActionHandler>,
+}
+
+impl ConsoleState {
+    /// Create a read-only console state (actions return `501 Not Implemented`).
+    pub fn new(store: Arc<RwLock<FleetStore>>, updates: broadcast::Sender<()>) -> Self {
+        Self {
+            store,
+            updates,
+            actions: Arc::new(ReadOnlyActions),
+        }
+    }
+
+    /// Create a console state with an injectable [`ActionHandler`].
+    pub fn with_actions(
+        store: Arc<RwLock<FleetStore>>,
+        updates: broadcast::Sender<()>,
+        actions: Arc<dyn ActionHandler>,
+    ) -> Self {
+        Self {
+            store,
+            updates,
+            actions,
+        }
+    }
 }
 
 /// Serve HTTP/1.1 on `listener` until it errors or the task is aborted.

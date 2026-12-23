@@ -94,6 +94,118 @@ pub struct KeyValue {
     pub tone: Option<StatusTone>,
 }
 
+/// Semantic kind of declarative action control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    /// Dispatch a mutating or fetch action.
+    Trigger,
+    /// Toggle a boolean setting (`enabled` holds the current state).
+    Toggle {
+        /// Current boolean state of the toggle.
+        enabled: bool,
+    },
+    /// Open the live job log drawer for an active job.
+    OpenJobLogs,
+}
+
+/// Widget kind for one parameter field of an [`ActionSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionFieldKind {
+    /// Free-text input.
+    Text {
+        /// Optional placeholder hint shown when empty.
+        placeholder: String,
+    },
+    /// Closed choice selector (`(value, label)` pairs).
+    Select {
+        /// Allowed `(value, label)` options.
+        options: Vec<(String, String)>,
+    },
+    /// Fixed hidden parameter bound to the action.
+    Hidden,
+}
+
+/// One parameter field bound to an [`ActionSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionField {
+    /// Parameter key sent when the action is invoked.
+    pub name: String,
+    /// Human-readable label (empty for hidden fields).
+    pub label: String,
+    /// Input widget kind.
+    pub kind: ActionFieldKind,
+    /// Initial/default value.
+    pub value: String,
+    /// Whether a non-empty value is required.
+    pub required: bool,
+}
+
+impl ActionField {
+    /// A fixed hidden field.
+    pub fn hidden(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            label: String::new(),
+            kind: ActionFieldKind::Hidden,
+            value: value.into(),
+            required: false,
+        }
+    }
+
+    /// A text input field.
+    pub fn text(
+        name: impl Into<String>,
+        label: impl Into<String>,
+        placeholder: impl Into<String>,
+        required: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            label: label.into(),
+            kind: ActionFieldKind::Text {
+                placeholder: placeholder.into(),
+            },
+            value: String::new(),
+            required,
+        }
+    }
+
+    /// A select dropdown field.
+    pub fn select(
+        name: impl Into<String>,
+        label: impl Into<String>,
+        options: Vec<(String, String)>,
+        default_value: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            label: label.into(),
+            kind: ActionFieldKind::Select { options },
+            value: default_value.into(),
+            required: true,
+        }
+    }
+}
+
+/// A declarative action control rendered by a backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionSpec {
+    /// Stable identifier for this control.
+    pub id: String,
+    /// Human-readable control label.
+    pub label: String,
+    /// Logical action key (e.g. `fetch`, `sync`, `nix-update`, `job-logs`).
+    pub action: String,
+    /// Semantic kind of action control.
+    pub kind: ActionKind,
+    /// Semantic tone for emphasis.
+    pub tone: StatusTone,
+    /// Declarative fields bound to the control.
+    pub fields: Vec<ActionField>,
+    /// Whether invoking this control opens the job log drawer.
+    pub opens_drawer: bool,
+}
+
 /// One block inside a section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
@@ -105,6 +217,13 @@ pub enum Block {
     Table(Table),
     /// A line of prose.
     Paragraph(String),
+    /// A group of declarative action controls.
+    Actions {
+        /// Optional heading describing what these actions target.
+        title: String,
+        /// The declarative controls in order.
+        actions: Vec<ActionSpec>,
+    },
 }
 
 /// A titled section of a view.

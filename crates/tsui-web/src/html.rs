@@ -116,6 +116,7 @@ fn render_section(out: &mut String, section: &Section) {
                 out.push_str(&escape(text));
                 out.push_str("</p>\n");
             }
+            Block::Actions { .. } => {}
         }
     }
     out.push_str("</section>\n");

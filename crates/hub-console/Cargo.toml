@@ -11,6 +11,10 @@ workspace = true
 tsui-core = { path = "../tsui-core" }
 tsui-web = { path = "../tsui-web" }
 hub-protocol = { workspace = true }
+moco-repo = { workspace = true }
+moco-nix = { workspace = true }
+moco-incus = { workspace = true }
+moco-job = { workspace = true }
 vox = { workspace = true }
 facet = { workspace = true }
 tokio = { workspace = true }
@@ -18,6 +22,5 @@ tokio = { workspace = true }
 [dev-dependencies]
 serde_json = { workspace = true }
 hub = { workspace = true }
-moco-repo = { workspace = true }
-moco-nix = { workspace = true }
-moco-incus = { workspace = true }
+node = { workspace = true }
+moco-hub = { workspace = true }

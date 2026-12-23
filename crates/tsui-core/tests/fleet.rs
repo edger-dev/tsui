@@ -560,3 +560,215 @@ fn stale_nodes_lists_offline_nodes_and_view_default_is_empty() {
     let view = View::default();
     assert!(view.sections.is_empty());
 }
+
+#[test]
+fn render_view_emits_declarative_actions_for_repos_nix_and_incus() {
+    use tsui_core::ui::{ActionFieldKind, ActionKind, ActionSpec};
+
+    let mut store = FleetStore::new();
+    store.apply_topology_snapshot(
+        &[
+            NodeRef {
+                node_id: "edger".into(),
+                links: vec!["stable".into()],
+            },
+            NodeRef {
+                node_id: "sora".into(),
+                links: vec!["stable".into()],
+            },
+        ],
+        100,
+    );
+    store.apply_fleet_event(
+        "fleet.edger.repo",
+        &repo_payload(vec![repo_status("tsui", true)]),
+        100,
+        true,
+    );
+    let mut edger_nix = nix_status(36);
+    edger_nix.auto_update = true;
+    edger_nix.active_job_id = Some("job-42".into());
+    store.apply_fleet_event("fleet.edger.nix", &nix_payload(&edger_nix), 100, true);
+    store.apply_fleet_event(
+        "fleet.edger.incus",
+        &incus_payload(vec![container(
+            "yolo",
+            ContainerState::Running,
+            ContainerKind::NixOS,
+            Some("edger-yolo"),
+        )]),
+        100,
+        true,
+    );
+    // sora has no active job id, so it must NOT emit an OpenJobLogs control.
+    store.apply_fleet_event("fleet.sora.nix", &nix_payload(&nix_status(3)), 100, true);
+
+    let view = render_view(&store.overview());
+
+    let edger = view
+        .sections
+        .iter()
+        .find(|s| s.id == "node-edger")
+        .expect("edger section");
+    let actions: Vec<&ActionSpec> = edger
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Actions { actions, .. } => Some(actions.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        !actions.is_empty(),
+        "edger section must emit declarative actions"
+    );
+
+    // Per-repo actions: Fetch, Sync (optional target_sha), Auto-Sync toggle.
+    let fetch = actions
+        .iter()
+        .find(|a| a.action == "fetch")
+        .expect("repo fetch action");
+    assert_eq!(fetch.kind, ActionKind::Trigger);
+    assert!(
+        fetch
+            .fields
+            .iter()
+            .any(|f| f.name == "node" && f.value == "edger")
+    );
+    assert!(
+        fetch
+            .fields
+            .iter()
+            .any(|f| f.name == "name" && f.value == "tsui")
+    );
+
+    let sync = actions
+        .iter()
+        .find(|a| a.action == "sync")
+        .expect("repo sync action");
+    assert!(sync.opens_drawer, "sync opens the job log drawer");
+    assert!(
+        sync.fields.iter().any(|f| f.name == "target_sha"
+            && matches!(f.kind, ActionFieldKind::Text { .. })
+            && !f.required),
+        "sync carries optional target_sha input"
+    );
+
+    let auto_sync = actions
+        .iter()
+        .find(|a| a.action == "auto-sync")
+        .expect("repo auto-sync toggle");
+    assert_eq!(auto_sync.kind, ActionKind::Toggle { enabled: false });
+
+    // Per-node Nix actions: Dry Build, Update to SHA (scope + optional SHA),
+    // Auto-Update toggle, and View Job Logs for active_job_id.
+    let dry_build = actions
+        .iter()
+        .find(|a| {
+            a.action == "nix-update"
+                && a.fields
+                    .iter()
+                    .any(|f| f.name == "dry_build_only" && f.value == "true")
+        })
+        .expect("nix dry build action");
+    assert!(dry_build.opens_drawer);
+    assert!(
+        dry_build
+            .fields
+            .iter()
+            .any(|f| f.name == "scope" && matches!(f.kind, ActionFieldKind::Select { .. }))
+    );
+
+    let nix_update = actions
+        .iter()
+        .find(|a| {
+            a.action == "nix-update"
+                && a.fields
+                    .iter()
+                    .any(|f| f.name == "dry_build_only" && f.value == "false")
+        })
+        .expect("nix update action");
+    assert!(nix_update.opens_drawer);
+    assert!(
+        nix_update
+            .fields
+            .iter()
+            .any(|f| f.name == "target_sha" && matches!(f.kind, ActionFieldKind::Text { .. }))
+    );
+    assert!(
+        nix_update
+            .fields
+            .iter()
+            .any(|f| f.name == "scope" && matches!(f.kind, ActionFieldKind::Select { .. }))
+    );
+
+    let auto_update = actions
+        .iter()
+        .find(|a| a.action == "auto-update")
+        .expect("nix auto-update toggle");
+    assert_eq!(auto_update.kind, ActionKind::Toggle { enabled: true });
+
+    let view_logs = actions
+        .iter()
+        .find(|a| a.kind == ActionKind::OpenJobLogs)
+        .expect("View Job Logs button when active_job_id is Some");
+    assert!(view_logs.opens_drawer);
+    assert!(
+        view_logs
+            .fields
+            .iter()
+            .any(|f| f.name == "job_id" && f.value == "job-42")
+    );
+
+    // Per-container Incus actions: Snapshot, Restore, Update.
+    let snap = actions
+        .iter()
+        .find(|a| a.action == "incus-snapshot")
+        .expect("incus snapshot action");
+    assert!(snap.opens_drawer);
+    assert!(
+        snap.fields
+            .iter()
+            .any(|f| f.name == "name" && f.value == "yolo")
+    );
+    assert!(snap.fields.iter().any(|f| f.name == "label" && f.required));
+
+    let restore = actions
+        .iter()
+        .find(|a| a.action == "incus-restore")
+        .expect("incus restore action");
+    assert!(restore.opens_drawer);
+    assert!(
+        restore
+            .fields
+            .iter()
+            .any(|f| f.name == "snapshot" && f.required)
+    );
+
+    let incus_update = actions
+        .iter()
+        .find(|a| a.action == "incus-update")
+        .expect("incus update action");
+    assert!(incus_update.opens_drawer);
+    assert!(
+        incus_update
+            .fields
+            .iter()
+            .any(|f| f.name == "target_sha" && !f.required)
+    );
+
+    // sora has active_job_id == None -> no OpenJobLogs control.
+    let sora = view
+        .sections
+        .iter()
+        .find(|s| s.id == "node-sora")
+        .expect("sora section");
+    let sora_has_open_logs = sora.blocks.iter().any(|b| {
+        matches!(b, Block::Actions { actions, .. } if actions.iter().any(|a| a.kind == ActionKind::OpenJobLogs))
+    });
+    assert!(
+        !sora_has_open_logs,
+        "node without active_job_id must not emit View Job Logs button"
+    );
+}

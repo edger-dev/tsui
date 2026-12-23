@@ -419,6 +419,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "facet-json"
+version = "0.50.0-rc.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82902c758e29af6599f852dd783206697fd33383fa499b07bdcddbd8eb1ef4d0"
+dependencies = [
+ "facet 0.50.0-rc.5",
+ "facet-core 0.50.0-rc.5",
+ "facet-format 0.50.0-rc.5",
+ "facet-reflect 0.50.0-rc.5",
+ "weavy",
+]
+
+[[package]]
 name = "facet-macro-parse"
 version = "0.43.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -801,9 +814,12 @@ dependencies = [
  "facet 0.50.0-rc.5",
  "hub",
  "hub-protocol",
+ "moco-hub",
  "moco-incus",
+ "moco-job",
  "moco-nix",
  "moco-repo",
+ "node",
  "serde_json",
  "tokio",
  "tsui-core",
@@ -970,7 +986,7 @@ dependencies = [
 [[package]]
 name = "moco-core"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=10ca74b#10ca74bebb93159172cb8bd640a8a60f5aec3bc3"
+source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
 dependencies = [
  "facet 0.43.2",
  "moco-internals",
@@ -978,20 +994,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "moco-hub"
+version = "0.1.0-dev"
+source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
+dependencies = [
+ "hub-protocol",
+ "moco-incus",
+ "moco-job",
+ "moco-nix",
+ "moco-repo",
+ "node",
+ "tokio",
+ "vox",
+]
+
+[[package]]
 name = "moco-incus"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=10ca74b#10ca74bebb93159172cb8bd640a8a60f5aec3bc3"
+source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
 dependencies = [
  "facet 0.43.2",
  "facet-styx",
  "moco-core",
+ "moco-job",
  "serde_json",
 ]
 
 [[package]]
 name = "moco-internals"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=10ca74b#10ca74bebb93159172cb8bd640a8a60f5aec3bc3"
+source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
 dependencies = [
  "facet 0.43.2",
  "facet-styx",
@@ -999,9 +1031,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "moco-job"
+version = "0.1.0-dev"
+source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
+dependencies = [
+ "facet 0.43.2",
+ "facet-styx",
+ "moco-core",
+ "nix",
+ "vt100",
+]
+
+[[package]]
 name = "moco-macros"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=10ca74b#10ca74bebb93159172cb8bd640a8a60f5aec3bc3"
+source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
 dependencies = [
  "moco-internals",
 ]
@@ -1009,21 +1053,23 @@ dependencies = [
 [[package]]
 name = "moco-nix"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=10ca74b#10ca74bebb93159172cb8bd640a8a60f5aec3bc3"
+source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
 dependencies = [
  "facet 0.43.2",
  "facet-styx",
  "moco-core",
+ "moco-job",
 ]
 
 [[package]]
 name = "moco-repo"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=10ca74b#10ca74bebb93159172cb8bd640a8a60f5aec3bc3"
+source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
 dependencies = [
  "facet 0.43.2",
  "facet-styx",
  "moco-core",
+ "moco-job",
 ]
 
 [[package]]
@@ -1042,6 +1088,20 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+]
+
+[[package]]
+name = "node"
+version = "0.0.0"
+source = "git+https://github.com/edger-dev/hub?rev=c8d8fba#c8d8fba62bbfd3e638fe36f1d0de001469265474"
+dependencies = [
+ "facet 0.50.0-rc.5",
+ "facet-json",
+ "hub-protocol",
+ "rustls",
+ "tokio",
+ "tokio-tungstenite",
+ "vox",
 ]
 
 [[package]]
@@ -2055,6 +2115,27 @@ dependencies = [
  "vox-types",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "vt100"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "054ff75fb8fa83e609e685106df4faeffdf3a735d3c74ebce97ec557d5d36fd9"
+dependencies = [
+ "itoa",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
 ]
 
 [[package]]

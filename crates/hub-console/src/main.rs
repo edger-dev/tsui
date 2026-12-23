@@ -39,10 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&store),
         updates.clone(),
     ));
-    let state = ConsoleState {
-        store: Arc::clone(&store),
-        updates,
-    };
+    let state = ConsoleState::new(Arc::clone(&store), updates);
     let server = tokio::spawn(tsui_web::serve(listener, state));
 
     tokio::select! {

@@ -10,6 +10,10 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod actions;
+
+pub use actions::{HubActionHandler, SharedHubClient};
+
 use hub_protocol::service::ConsumerApiClient;
 use hub_protocol::{HubEvent, TopologyEvent as HubTopologyEvent, TopologySnapshot};
 use tokio::net::TcpStream;
@@ -141,6 +145,19 @@ pub async fn run_subscriber(
     auth_token: Option<String>,
     store: Arc<RwLock<FleetStore>>,
     updates: broadcast::Sender<()>,
+) {
+    let shared_client = Arc::new(RwLock::new(None));
+    run_subscriber_with_client(hub_addr, auth_token, store, updates, shared_client).await;
+}
+
+/// Same as [`run_subscriber`], publishing the active [`ConsumerApiClient`] into
+/// `shared_client` while connected so [`HubActionHandler`] can route RPCs.
+pub async fn run_subscriber_with_client(
+    hub_addr: String,
+    auth_token: Option<String>,
+    store: Arc<RwLock<FleetStore>>,
+    updates: broadcast::Sender<()>,
+    _shared_client: SharedHubClient,
 ) {
     let mut failures: u32 = 0;
     loop {

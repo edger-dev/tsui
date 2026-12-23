@@ -11,11 +11,12 @@ license = "MIT"
 # checkouts via file:// so the workspace resolves offline).
 hub-protocol = { git = "https://github.com/edger-dev/hub", rev = "c8d8fba" }
 hub = { git = "https://github.com/edger-dev/hub", rev = "c8d8fba" }
-moco-repo = { git = "https://github.com/edger-dev/moco", rev = "10ca74b" }
-moco-nix = { git = "https://github.com/edger-dev/moco", rev = "10ca74b" }
-moco-incus = { git = "https://github.com/edger-dev/moco", rev = "10ca74b" }
-moco-hub = { git = "https://github.com/edger-dev/moco", rev = "10ca74b" }
-moco-node = { git = "https://github.com/edger-dev/moco", rev = "10ca74b" }
+moco-repo = { git = "https://github.com/edger-dev/moco", rev = "bb1cf93" }
+moco-nix = { git = "https://github.com/edger-dev/moco", rev = "bb1cf93" }
+moco-incus = { git = "https://github.com/edger-dev/moco", rev = "bb1cf93" }
+moco-job = { git = "https://github.com/edger-dev/moco", rev = "bb1cf93" }
+moco-hub = { git = "https://github.com/edger-dev/moco", rev = "bb1cf93" }
+moco-node = { git = "https://github.com/edger-dev/moco", rev = "bb1cf93" }
 node = { git = "https://github.com/edger-dev/hub", rev = "c8d8fba" }
 
 # The vox/phon/facet rc.7 handshake schema-decode regression is avoided by
