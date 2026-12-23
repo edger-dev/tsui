@@ -345,6 +345,7 @@ const CONSOLE_JS: &str = "\
   var activeStream = null;
   var activeNode = null;
   var activeJob = null;
+  var pendingRefresh = false;
 
   function setStatus(text, tone) {
     if (!drawerStatus) { return; }
@@ -357,6 +358,14 @@ const CONSOLE_JS: &str = "\
       activeStream.close();
       activeStream = null;
     }
+  }
+
+  function formatDoneStatus(chunk) {
+    var base = chunk.status || 'done';
+    if (base === 'Done' && typeof chunk.exit_code === 'number' && chunk.exit_code !== 0) {
+      return 'Done (exit ' + chunk.exit_code + ')';
+    }
+    return base;
   }
 
   function openJobDrawer(node, jobId) {
@@ -374,6 +383,7 @@ const CONSOLE_JS: &str = "\
     var es = new EventSource(url);
     activeStream = es;
     es.addEventListener('log', function (ev) {
+      if (activeStream !== es) { return; }
       try {
         var chunk = JSON.parse(ev.data);
         if (chunk.skipped > 0 && drawerLog) {
@@ -387,19 +397,32 @@ const CONSOLE_JS: &str = "\
       } catch (_e) {}
     });
     es.addEventListener('done', function (ev) {
+      if (activeStream !== es) { return; }
       try {
         var chunk = JSON.parse(ev.data);
         var ok = chunk.status === 'Done' && (chunk.exit_code === 0 || chunk.exit_code === null || chunk.exit_code === undefined);
-        setStatus(chunk.status || 'done', ok ? 'ok' : 'danger');
+        setStatus(formatDoneStatus(chunk), ok ? 'ok' : 'danger');
       } catch (_e) {
         setStatus('done', 'ok');
       }
       if (cancelBtn) { cancelBtn.disabled = true; }
       closeStream();
     });
+    es.addEventListener('stream_error', function (ev) {
+      if (activeStream !== es) { return; }
+      var msg = 'stream error';
+      try {
+        var data = JSON.parse(ev.data);
+        if (data && data.error) { msg = data.error; }
+      } catch (_e) {}
+      setStatus(msg, 'danger');
+      if (cancelBtn) { cancelBtn.disabled = true; }
+      closeStream();
+    });
     es.addEventListener('error', function () {
       if (activeStream === es) {
         setStatus('stream closed', 'danger');
+        if (cancelBtn) { cancelBtn.disabled = true; }
         closeStream();
       }
     });
@@ -408,20 +431,36 @@ const CONSOLE_JS: &str = "\
   if (closeBtn) {
     closeBtn.addEventListener('click', function () {
       closeStream();
+      activeNode = null;
+      activeJob = null;
       if (drawer) { drawer.hidden = true; }
+      if (pendingRefresh) {
+        pendingRefresh = false;
+        location.reload();
+      }
     });
   }
 
   if (cancelBtn) {
     cancelBtn.addEventListener('click', function () {
-      if (!activeNode || !activeJob) { return; }
+      var targetNode = activeNode;
+      var targetJob = activeJob;
+      if (!targetNode || !targetJob) { return; }
       cancelBtn.disabled = true;
-      var url = '/api/jobs/' + encodeURIComponent(activeNode) + '/' + encodeURIComponent(activeJob) + '/kill';
+      var url = '/api/jobs/' + encodeURIComponent(targetNode) + '/' + encodeURIComponent(targetJob) + '/kill';
       fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
         .then(function (r) {
-          if (!r.ok) { setStatus('cancel failed (' + r.status + ')', 'danger'); }
+          if (activeNode !== targetNode || activeJob !== targetJob) { return; }
+          if (!r.ok) {
+            setStatus('cancel failed (' + r.status + ')', 'danger');
+            cancelBtn.disabled = false;
+          }
         })
-        .catch(function () { setStatus('cancel failed', 'danger'); });
+        .catch(function () {
+          if (activeNode !== targetNode || activeJob !== targetJob) { return; }
+          setStatus('cancel failed', 'danger');
+          cancelBtn.disabled = false;
+        });
     });
   }
 
@@ -432,6 +471,8 @@ const CONSOLE_JS: &str = "\
     var action = form.getAttribute('data-action');
     var kind = form.getAttribute('data-kind');
     var msgEl = form.querySelector('.action-msg');
+    var submitBtn = form.querySelector('button[type=\"submit\"]');
+    if (submitBtn && submitBtn.disabled) { return; }
     var payload = {};
     var elements = form.elements;
     for (var i = 0; i < elements.length; i++) {
@@ -450,6 +491,7 @@ const CONSOLE_JS: &str = "\
       }
       return;
     }
+    if (submitBtn) { submitBtn.disabled = true; }
     if (msgEl) { msgEl.textContent = 'running...'; }
     fetch('/api/actions/' + encodeURIComponent(action), {
       method: 'POST',
@@ -472,13 +514,20 @@ const CONSOLE_JS: &str = "\
       })
       .catch(function () {
         if (msgEl) { msgEl.textContent = 'request failed'; }
+      })
+      .finally(function () {
+        if (submitBtn) { submitBtn.disabled = false; }
       });
   });
 
   if (window.EventSource) {
     var refreshEs = new EventSource('/events');
     refreshEs.addEventListener('refresh', function () {
-      if (document.visibilityState === 'visible' && (!drawer || drawer.hidden)) {
+      if (drawer && !drawer.hidden) {
+        pendingRefresh = true;
+        return;
+      }
+      if (document.visibilityState === 'visible') {
         location.reload();
       }
     });

@@ -647,6 +647,29 @@ async fn action_routes_dispatch_to_handler_and_enforce_method_json_and_body_limi
         "missing label must be 400: {missing_field}"
     );
 
+    // Missing required `dry_build_only` on nix-update -> 400 (must never silently default to live switch).
+    let missing_dry_build = post_json(
+        addr,
+        "/api/actions/nix-update",
+        r#"{"node":"edger","scope":"system"}"#,
+    )
+    .await;
+    assert!(
+        missing_dry_build.starts_with("HTTP/1.1 400"),
+        "missing dry_build_only must be 400: {missing_dry_build}"
+    );
+
+    // Invalid offset query param -> 400.
+    let bad_offset = raw_request(
+        addr,
+        "GET /api/jobs/edger/job-1/logs?offset HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        bad_offset.starts_with("HTTP/1.1 400"),
+        "bare offset query must be 400: {bad_offset}"
+    );
+
     // Oversized body (> 64 KiB) -> 413.
     let huge_len = tsui_web::MAX_BODY_BYTES + 1;
     let huge_req = format!(

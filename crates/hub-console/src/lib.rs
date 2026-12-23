@@ -1,6 +1,7 @@
-//! `hub-console` — the read-only fleet console: dials `hub` as a
-//! `ConsumerApiClient`, follows `fleet.` retained events and topology, and
-//! feeds a shared [`FleetStore`] rendered by `tsui-web`.
+//! `hub-console` — the fleet console: dials `hub` as a `ConsumerApiClient`,
+//! follows `fleet.` retained events and topology into a shared [`FleetStore`],
+//! dispatches fleet actions and `moco-job` log reads over routed RPCs, and
+//! serves `tsui-web`.
 //!
 //! Zero `kudo` dependency.
 //!
@@ -193,6 +194,23 @@ pub fn backoff_delay(failures: u32) -> Duration {
     Duration::from_millis(millis.min(5_000))
 }
 
+struct ClearClientOnDrop(SharedHubClient);
+
+impl Drop for ClearClientOnDrop {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.try_write() {
+            *guard = None;
+        } else {
+            let client = Arc::clone(&self.0);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    *client.write().await = None;
+                });
+            }
+        }
+    }
+}
+
 async fn connect_and_subscribe(
     hub_addr: &str,
     auth_token: Option<&str>,
@@ -208,6 +226,7 @@ async fn connect_and_subscribe(
             .map_err(|e| format!("authenticate: {e:?}"))?;
     }
     *shared_client.write().await = Some(client.clone());
+    let _clear_guard = ClearClientOnDrop(Arc::clone(shared_client));
 
     // Initial topology snapshot.
     let snapshot = client

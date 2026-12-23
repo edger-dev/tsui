@@ -717,7 +717,12 @@ fn nix_actions(node_id: &str, nix: &NixStatus) -> Block {
             opens_drawer: false,
         },
     ];
-    if let Some(job_id) = &nix.active_job_id {
+    if let Some(job_id) = nix
+        .active_job_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
         actions.push(ActionSpec {
             id: format!("nix-job-logs-{node_id}"),
             label: "View Job Logs".into(),

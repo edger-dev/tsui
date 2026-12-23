@@ -172,8 +172,9 @@ enum BodyReadError {
 async fn handle_connection(mut stream: TcpStream, state: Arc<ConsoleState>) {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
-    // Read until the end of the request head (`\r\n\r\n`), bounded so a huge
-    // or slow request cannot exhaust memory.
+    let head_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Read until the end of the request head (`\r\n\r\n`), bounded by both size
+    // and a single total deadline so slow or huge requests cannot stall memory.
     let head_end = loop {
         if let Some(pos) = find_head_end(&buf) {
             break Some(pos);
@@ -181,7 +182,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ConsoleState>) {
         if buf.len() > MAX_HEAD_BYTES {
             break None;
         }
-        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await {
+        match tokio::time::timeout_at(head_deadline, stream.read(&mut chunk)).await {
             Ok(Ok(0)) | Err(_) => break None,
             Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
             Ok(Err(_)) => break None,
@@ -199,16 +200,6 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ConsoleState>) {
     };
 
     let Some(route) = parse_route(&path) else {
-        if method != "GET" && method != "POST" {
-            let _ = write_response(
-                &mut stream,
-                405,
-                "text/plain; charset=utf-8",
-                "method not allowed",
-            )
-            .await;
-            return;
-        }
         let _ = write_response(&mut stream, 404, "text/plain; charset=utf-8", "not found").await;
         return;
     };
@@ -386,7 +377,7 @@ async fn dispatch_action(
                     "invalid scope `{scope_raw}`; expected system, home_manager, or both"
                 ))
             })?;
-            let dry_build_only = optional_bool(body, "dry_build_only")?.unwrap_or(false);
+            let dry_build_only = required_bool(body, "dry_build_only")?;
             let reply = state
                 .actions
                 .nix_update(NixUpdateRequest {
@@ -480,19 +471,12 @@ fn required_bool(body: &serde_json::Value, key: &str) -> Result<bool, ActionErro
         .ok_or_else(|| ActionError::BadRequest(format!("missing boolean `{key}`")))
 }
 
-fn optional_bool(body: &serde_json::Value, key: &str) -> Result<Option<bool>, ActionError> {
-    match body.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::Bool(v)) => Ok(Some(*v)),
-        Some(_) => Err(ActionError::BadRequest(format!(
-            "`{key}` must be a boolean"
-        ))),
-    }
-}
-
 fn parse_content_length(head: &str) -> Result<usize, BodyReadError> {
     let mut found: Option<usize> = None;
-    for line in head.lines().skip(1) {
+    for line in head.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
         let Some((name, val)) = line.split_once(':') else {
             continue;
         };
@@ -504,6 +488,9 @@ fn parse_content_length(head: &str) -> Result<usize, BodyReadError> {
             ));
         }
         if name.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(BodyReadError::BadRequest("invalid content-length"));
+            }
             let parsed = val
                 .parse::<usize>()
                 .map_err(|_| BodyReadError::BadRequest("invalid content-length"))?;
@@ -534,12 +521,11 @@ async fn read_bounded_body(
     let take = already_read.len().min(content_length);
     body.extend_from_slice(&already_read[..take]);
     let mut chunk = [0u8; 4096];
+    let body_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while body.len() < content_length {
         let remaining = content_length - body.len();
         let slice_len = remaining.min(chunk.len());
-        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk[..slice_len]))
-            .await
-        {
+        match tokio::time::timeout_at(body_deadline, stream.read(&mut chunk[..slice_len])).await {
             Ok(Ok(0)) | Err(_) | Ok(Err(_)) => {
                 return Err(BodyReadError::BadRequest("incomplete request body"));
             }
@@ -557,10 +543,14 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
 
 /// Extract `(method, path, optional_query)` from the HTTP request line.
 fn request_line(head: &str) -> Option<(String, String, Option<String>)> {
-    let line = head.lines().next()?;
+    let line = head.split("\r\n").next()?;
     let mut parts = line.split_whitespace();
     let method = parts.next()?;
     let target = parts.next()?;
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") || parts.next().is_some() {
+        return None;
+    }
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), Some(q.to_string())),
         None => (target.to_string(), None),
@@ -576,9 +566,15 @@ fn parse_offset_query(query: Option<&str>) -> Result<u64, &'static str> {
         if pair.is_empty() {
             continue;
         }
+        if pair == "offset" {
+            return Err("invalid offset query param");
+        }
         if let Some((k, v)) = pair.split_once('=')
             && k == "offset"
         {
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid offset query param");
+            }
             return v.parse::<u64>().map_err(|_| "invalid offset query param");
         }
     }
@@ -723,13 +719,17 @@ async fn stream_job_logs(
     stream.flush().await?;
 
     let mut current = first;
+    let mut last_status: Option<String> = None;
     let mut idle_ticks: u32 = 0;
+    let mut scratch = [0u8; 64];
     loop {
-        if !current.text.is_empty() || current.skipped > 0 {
+        let status_changed = last_status.as_deref() != Some(current.status.as_str());
+        if !current.text.is_empty() || current.skipped > 0 || status_changed {
             let data = chunk_json(&current).to_string();
             let frame = format!("event: log\ndata: {data}\n\n");
             stream.write_all(frame.as_bytes()).await?;
             stream.flush().await?;
+            last_status = Some(current.status.clone());
             idle_ticks = 0;
         }
         offset = current.next_offset;
@@ -746,7 +746,14 @@ async fn stream_job_logs(
             stream.write_all(b": keepalive\n\n").await?;
             stream.flush().await?;
         }
-        tokio::time::sleep(STREAM_POLL_INTERVAL).await;
+        tokio::select! {
+            _ = tokio::time::sleep(STREAM_POLL_INTERVAL) => {}
+            read_res = stream.read(&mut scratch) => {
+                if matches!(read_res, Ok(0) | Err(_)) {
+                    break;
+                }
+            }
+        }
         match state
             .actions
             .tail_job(node.clone(), job_id.clone(), offset)
@@ -755,7 +762,7 @@ async fn stream_job_logs(
             Ok(next) => current = next,
             Err(err) => {
                 let data = serde_json::json!({ "error": err.message() }).to_string();
-                let frame = format!("event: error\ndata: {data}\n\n");
+                let frame = format!("event: stream_error\ndata: {data}\n\n");
                 let _ = stream.write_all(frame.as_bytes()).await;
                 let _ = stream.flush().await;
                 break;
@@ -776,28 +783,37 @@ async fn stream_events(stream: &mut TcpStream, state: &ConsoleState) -> std::io:
     stream.write_all(b"event: hello\ndata: ready\n\n").await?;
     stream.flush().await?;
 
+    let mut scratch = [0u8; 64];
     loop {
-        match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
-            Ok(Ok(())) => {
-                if stream
-                    .write_all(b"event: refresh\ndata: update\n\n")
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                if stream.flush().await.is_err() {
-                    break;
+        tokio::select! {
+            recv = tokio::time::timeout(Duration::from_secs(15), rx.recv()) => {
+                match recv {
+                    Ok(Ok(())) => {
+                        if stream
+                            .write_all(b"event: refresh\ndata: update\n\n")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if stream.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                    Err(_) => {
+                        if stream.write_all(b": keepalive\n\n").await.is_err() {
+                            break;
+                        }
+                        if stream.flush().await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(broadcast::error::RecvError::Closed)) => break,
-            Err(_) => {
-                // Keepalive comment so an idle stream stays open.
-                if stream.write_all(b": keepalive\n\n").await.is_err() {
-                    break;
-                }
-                if stream.flush().await.is_err() {
+            read_res = stream.read(&mut scratch) => {
+                if matches!(read_res, Ok(0) | Err(_)) {
                     break;
                 }
             }

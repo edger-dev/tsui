@@ -1,12 +1,16 @@
 //! `tsui-web` — the HTML renderer and minimal async HTTP/1.1 server for
-//! `tsui-core`'s data-driven `View` IR.
+//! `tsui-core`'s data-driven `View` IR, declarative actions, and live job logs.
 //!
 //! Routes:
-//! - `GET /` → `200 text/html; charset=utf-8` rendering the current `View`
+//! - `GET /` → `200 text/html; charset=utf-8` rendering the current `View` and Job Log Drawer
 //! - `GET /api/fleet.json` → `200 application/json` with the structured fleet
 //! - `GET /healthz` → `200 text/plain` body `ok`
 //! - `GET /events` → `200 text/event-stream` pushing `refresh` notifications
-//! - any other path → `404`
+//! - `POST /api/actions/{fetch,sync,auto-sync,nix-update,auto-update,incus-snapshot,incus-restore,incus-update}` → bounded JSON action dispatch
+//! - `GET /api/jobs/<node>` → job list JSON
+//! - `GET /api/jobs/<node>/<job_id>/{logs,stream}` → incremental job log JSON / SSE
+//! - `POST /api/jobs/<node>/<job_id>/kill` → cancel running job
+//! - any other path → `404` (`405` on disallowed method for a known route)
 //!
 //! Built directly on `tokio::net::TcpListener` / `tokio::io`: no web framework
 //! dependency, no panics on malformed input.

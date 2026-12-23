@@ -7,6 +7,7 @@
 //! implements: c93df334c916701b616af68104ea153266eb7e15deaee667f0e484c60b340e19@c93df334c916701b616af68104ea153266eb7e15deaee667f0e484c60b340e19
 //! task: 8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4@8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use hub_protocol::service::ConsumerApiClient;
@@ -164,7 +165,7 @@ impl ActionHandler for HubActionHandler {
                 .route_bytes(&req.node, "repo-0", "fetch", payload)
                 .await?;
             let reply: moco_repo::wire::FetchReply =
-                moco_repo::wire::decode(&raw).map_err(decode_err)?;
+                decode_styx_reply(&raw, moco_repo::wire::decode).map_err(decode_err)?;
             let repos =
                 serde_json::Value::Array(reply.repos.iter().map(repo_status_json).collect());
             Ok(FetchActionReply { repos })
@@ -182,7 +183,7 @@ impl ActionHandler for HubActionHandler {
                 .route_bytes(&req.node, "repo-0", "sync", payload)
                 .await?;
             let reply: moco_repo::wire::SyncReply =
-                moco_repo::wire::decode(&raw).map_err(decode_err)?;
+                decode_styx_reply(&raw, moco_repo::wire::decode).map_err(decode_err)?;
             Ok(JobStarted {
                 job_id: reply.job_id,
             })
@@ -203,7 +204,7 @@ impl ActionHandler for HubActionHandler {
                 .route_bytes(&req.node, "repo-0", "set_auto_sync", payload)
                 .await?;
             let reply: moco_repo::wire::SetAutoSyncReply =
-                moco_repo::wire::decode(&raw).map_err(decode_err)?;
+                decode_styx_reply(&raw, moco_repo::wire::decode).map_err(decode_err)?;
             Ok(AutoSyncReply {
                 repo: repo_status_json(&reply),
             })
@@ -227,7 +228,7 @@ impl ActionHandler for HubActionHandler {
                 .route_bytes(&req.node, "nix-0", "update", payload)
                 .await?;
             let reply: moco_nix::wire::UpdateReply =
-                moco_nix::wire::decode(&raw).map_err(decode_err)?;
+                decode_styx_reply(&raw, moco_nix::wire::decode).map_err(decode_err)?;
             Ok(JobStarted {
                 job_id: reply.job_id,
             })
@@ -247,7 +248,7 @@ impl ActionHandler for HubActionHandler {
                 .route_bytes(&req.node, "nix-0", "set_auto_update", payload)
                 .await?;
             let reply: moco_nix::wire::SetAutoUpdateReply =
-                moco_nix::wire::decode(&raw).map_err(decode_err)?;
+                decode_styx_reply(&raw, moco_nix::wire::decode).map_err(decode_err)?;
             Ok(AutoUpdateReply {
                 nix: nix_status_json(&reply),
             })
@@ -268,7 +269,7 @@ impl ActionHandler for HubActionHandler {
                 .route_bytes(&req.node, "incus-0", "snapshot", payload)
                 .await?;
             let reply: moco_incus::wire::JobReply =
-                moco_incus::wire::decode(&raw).map_err(decode_err)?;
+                decode_styx_reply(&raw, moco_incus::wire::decode).map_err(decode_err)?;
             Ok(JobStarted {
                 job_id: reply.job_id,
             })
@@ -289,7 +290,7 @@ impl ActionHandler for HubActionHandler {
                 .route_bytes(&req.node, "incus-0", "restore", payload)
                 .await?;
             let reply: moco_incus::wire::JobReply =
-                moco_incus::wire::decode(&raw).map_err(decode_err)?;
+                decode_styx_reply(&raw, moco_incus::wire::decode).map_err(decode_err)?;
             Ok(JobStarted {
                 job_id: reply.job_id,
             })
@@ -310,7 +311,7 @@ impl ActionHandler for HubActionHandler {
                 .route_bytes(&req.node, "incus-0", "update", payload)
                 .await?;
             let reply: moco_incus::wire::JobReply =
-                moco_incus::wire::decode(&raw).map_err(decode_err)?;
+                decode_styx_reply(&raw, moco_incus::wire::decode).map_err(decode_err)?;
             Ok(JobStarted {
                 job_id: reply.job_id,
             })
@@ -322,7 +323,8 @@ impl ActionHandler for HubActionHandler {
             let raw = self
                 .route_bytes(&node, "jobs-0", "list", b"{}".to_vec())
                 .await?;
-            let reply = decode_list_reply(&raw).map_err(decode_err)?;
+            let reply: moco_job::wire::ListReply =
+                decode_styx_reply(&raw, moco_job::wire::decode).map_err(decode_err)?;
             let jobs = reply
                 .jobs
                 .into_iter()
@@ -355,7 +357,7 @@ impl ActionHandler for HubActionHandler {
                     .map_err(encode_err)?;
             let raw = self.route_bytes(&node, "jobs-0", "tail", payload).await?;
             let reply: moco_job::wire::TailReply =
-                moco_job::wire::decode(&raw).map_err(decode_err)?;
+                decode_styx_reply(&raw, moco_job::wire::decode).map_err(decode_err)?;
             let terminal = reply.status.is_terminal();
             let (status, exit_code) = format_job_status(&reply.status);
             Ok(JobLogChunk {
@@ -382,18 +384,21 @@ impl ActionHandler for HubActionHandler {
             .map_err(encode_err)?;
             let raw = self.route_bytes(&node, "jobs-0", "kill", payload).await?;
             let reply: moco_job::wire::KillReply =
-                moco_job::wire::decode(&raw).map_err(decode_err)?;
+                decode_styx_reply(&raw, moco_job::wire::decode).map_err(decode_err)?;
             Ok(JobKilled { id: reply.id })
         })
     }
 }
 
-/// Decode a `moco-job` `ListReply`, working around a `styx-format` compact-mode
-/// bug where multi-line strings (such as `moco-nix` shell scripts in `argv`)
-/// are emitted as inline heredocs (`<<TEXT\n...\nTEXT)`) without a trailing
-/// newline after the closing delimiter.
-fn decode_list_reply(raw: &[u8]) -> Result<moco_job::wire::ListReply, String> {
-    match moco_job::wire::decode::<moco_job::wire::ListReply>(raw) {
+/// Decode a compact Styx wire reply, working around a `styx-format 1.0.1`
+/// compact-mode bug where multi-line strings (such as `moco-nix` shell scripts
+/// in `argv` or multi-line error strings) are emitted as inline heredocs
+/// (`<<TEXT\n...\nTEXT)`) without a trailing newline after the closing delimiter.
+fn decode_styx_reply<T>(
+    raw: &[u8],
+    decode_fn: impl Fn(&[u8]) -> Result<T, String>,
+) -> Result<T, String> {
+    match decode_fn(raw) {
         Ok(reply) => Ok(reply),
         Err(first_err) => {
             let text = std::str::from_utf8(raw).map_err(|_| first_err.clone())?;
@@ -401,8 +406,7 @@ fn decode_list_reply(raw: &[u8]) -> Result<moco_job::wire::ListReply, String> {
             if repaired == text {
                 return Err(first_err);
             }
-            moco_job::wire::decode::<moco_job::wire::ListReply>(repaired.as_bytes())
-                .map_err(|_| first_err)
+            decode_fn(repaired.as_bytes()).map_err(|_| first_err)
         }
     }
 }
@@ -411,31 +415,22 @@ fn repair_compact_heredocs(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
-    let mut in_quote = false;
-    let mut escaped = false;
 
     while i < bytes.len() {
         let b = bytes[i];
-        if in_quote {
-            if let Some(ch) = input[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_quote = false;
-                }
-            } else {
-                break;
-            }
+        // Skip quoted strings verbatim so `<<` inside quotes is never rewritten.
+        if b == b'"' {
+            let end = scan_quoted_string(input, i);
+            out.push_str(&input[i..end]);
+            i = end;
             continue;
         }
-        if b == b'"' {
-            in_quote = true;
-            out.push('"');
-            i += 1;
+        // Skip Styx raw strings (`r"..."`, `r#"..."#`, …) verbatim.
+        if b == b'r'
+            && let Some(end) = scan_raw_string(input, i)
+        {
+            out.push_str(&input[i..end]);
+            i = end;
             continue;
         }
         if b == b'<'
@@ -455,6 +450,58 @@ fn repair_compact_heredocs(input: &str) -> String {
         }
     }
     out
+}
+
+fn scan_quoted_string(input: &str, start: usize) -> usize {
+    let mut i = start + 1;
+    let mut escaped = false;
+    while let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
+        i += ch.len_utf8();
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            break;
+        }
+    }
+    i
+}
+
+/// If `input[start..]` begins a Styx raw string (`r"..."`, `r#"..."#`, …) and
+/// is preceded by a delimiter/whitespace (not part of an identifier like `error`),
+/// return the byte index immediately past its closing quote + hashes.
+fn scan_raw_string(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if start > 0 {
+        let prev = bytes[start - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-' {
+            return None;
+        }
+    }
+    let mut hashes = 0usize;
+    let mut j = start + 1;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes && bytes.get(j + 1 + matched) == Some(&b'#') {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(j + 1 + hashes);
+            }
+        }
+        j += 1;
+    }
+    None
 }
 
 fn parse_inline_heredoc(input: &str, start: usize) -> Option<(&str, usize)> {
@@ -478,7 +525,7 @@ fn parse_inline_heredoc(input: &str, start: usize) -> Option<(&str, usize)> {
         let boundary_ok = after
             .as_bytes()
             .get(after_delim)
-            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+            .is_none_or(|b| matches!(*b, b'\n' | b'\r' | b' ' | b'\t' | b')' | b'}' | b','));
         if at_line_start && boundary_ok {
             let body_end = if abs > 0 { abs - 1 } else { 0 };
             let body = &after[..body_end];
@@ -498,6 +545,9 @@ fn write_styx_quoted(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+            }
             other => out.push(other),
         }
     }
@@ -523,7 +573,7 @@ mod tests {
                     "/bin/sh".into(),
                     "-eu".into(),
                     "-c".into(),
-                    "set -eu\necho 'line1'\necho 'line2'\nexit 0".into(),
+                    "set -eu\nTEXT=ignored\necho 'line1'\necho 'line2'\nexit 0".into(),
                 ],
                 cwd: "/tmp".into(),
                 verdict: moco_job::Verdict::Ungoverned,
@@ -531,9 +581,45 @@ mod tests {
             }],
         };
         let bytes = moco_job::wire::encode(&reply).unwrap_or_else(|e| panic!("encode: {e}"));
-        let decoded = decode_list_reply(&bytes).unwrap_or_else(|e| panic!("decode: {e}"));
+        let decoded: moco_job::wire::ListReply = decode_styx_reply(&bytes, moco_job::wire::decode)
+            .unwrap_or_else(|e| panic!("decode: {e}"));
         assert_eq!(decoded.jobs.len(), 1);
         assert_eq!(decoded.jobs[0].id, "job-1");
         assert_eq!(decoded.jobs[0].argv, reply.jobs[0].argv);
+    }
+
+    #[test]
+    fn decode_styx_reply_handles_raw_strings_and_control_chars_alongside_heredocs() {
+        let reply = moco_job::wire::ListReply {
+            jobs: vec![moco_job::wire::JobSummary {
+                id: "job-raw".into(),
+                status: JobStatus::Failed {
+                    error: "\x1b[31mboom\x1b[0m\nline 2\nline 3\nline 4".into(),
+                },
+                scope: moco_job::Scope::System,
+                name: r#"a\b\c\d\"#.into(),
+                port: 0,
+                external: false,
+                restarts: 0,
+                argv: vec![
+                    r#"c:\a\b\c\d\"#.into(),
+                    "line 1\nline 2\nline 3\nline 4".into(),
+                ],
+                cwd: "/tmp".into(),
+                verdict: moco_job::Verdict::Ungoverned,
+                phase_s: 0,
+            }],
+        };
+        let bytes = moco_job::wire::encode(&reply).unwrap_or_else(|e| panic!("encode: {e}"));
+        let decoded: moco_job::wire::ListReply = decode_styx_reply(&bytes, moco_job::wire::decode)
+            .unwrap_or_else(|e| panic!("decode: {e}"));
+        assert_eq!(decoded, reply);
+
+        let raw_input = "{a r#\"inner \" <<TEXT\nkept\nTEXT\"#, b <<TEXT\nx\ny\nTEXT}";
+        let repaired = repair_compact_heredocs(raw_input);
+        assert_eq!(
+            repaired,
+            "{a r#\"inner \" <<TEXT\nkept\nTEXT\"#, b \"x\\ny\"}"
+        );
     }
 }
