@@ -5,7 +5,9 @@
 //! Zero `kudo` dependency.
 //!
 //! implements: 37ef18047916b2072666d2d3fd6265987957ef748049a99ba17e022ab3a85e8f@37ef18047916b2072666d2d3fd6265987957ef748049a99ba17e022ab3a85e8f
+//! implements: c93df334c916701b616af68104ea153266eb7e15deaee667f0e484c60b340e19@c93df334c916701b616af68104ea153266eb7e15deaee667f0e484c60b340e19
 //! task: 864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4@864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4
+//! task: 8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4@8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -157,12 +159,19 @@ pub async fn run_subscriber_with_client(
     auth_token: Option<String>,
     store: Arc<RwLock<FleetStore>>,
     updates: broadcast::Sender<()>,
-    _shared_client: SharedHubClient,
+    shared_client: SharedHubClient,
 ) {
     let mut failures: u32 = 0;
     loop {
-        let outcome =
-            connect_and_subscribe(&hub_addr, auth_token.as_deref(), &store, &updates).await;
+        let outcome = connect_and_subscribe(
+            &hub_addr,
+            auth_token.as_deref(),
+            &store,
+            &updates,
+            &shared_client,
+        )
+        .await;
+        *shared_client.write().await = None;
         match outcome {
             Ok(()) => {
                 failures = 0;
@@ -189,6 +198,7 @@ async fn connect_and_subscribe(
     auth_token: Option<&str>,
     store: &Arc<RwLock<FleetStore>>,
     updates: &broadcast::Sender<()>,
+    shared_client: &SharedHubClient,
 ) -> Result<(), String> {
     let client = connect_consumer(hub_addr).await?;
     if let Some(token) = auth_token {
@@ -197,6 +207,7 @@ async fn connect_and_subscribe(
             .await
             .map_err(|e| format!("authenticate: {e:?}"))?;
     }
+    *shared_client.write().await = Some(client.clone());
 
     // Initial topology snapshot.
     let snapshot = client

@@ -13,7 +13,9 @@
 //!
 //! implements: 1883cbf4100f87096e5c7c99cea2ee950adb71bb3e46f2aea041e2667556cc64@1883cbf4100f87096e5c7c99cea2ee950adb71bb3e46f2aea041e2667556cc64
 //! implements: 37ef18047916b2072666d2d3fd6265987957ef748049a99ba17e022ab3a85e8f@37ef18047916b2072666d2d3fd6265987957ef748049a99ba17e022ab3a85e8f
+//! implements: 2c76289333cf3528feaee872baf0b4e60c99a7e794aa0eda042b14ac640af5b6@2c76289333cf3528feaee872baf0b4e60c99a7e794aa0eda042b14ac640af5b6
 //! task: 864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4@864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4
+//! task: 8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4@8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,7 +23,10 @@ use moco_incus::schema::{ContainerKind, ContainerState, ContainerStatus};
 use moco_nix::schema::NixStatus;
 use moco_repo::schema::RepoStatus;
 
-use crate::ui::{Badge, Block, Cell, KeyValue, Row, Section, StatusTone, Table, View};
+use crate::ui::{
+    ActionField, ActionKind, ActionSpec, Badge, Block, Cell, KeyValue, Row, Section, StatusTone,
+    Table, View,
+};
 
 /// The fleet cell kinds `hub-console` knows how to decode from
 /// `fleet.<node>.<cell>` topics.
@@ -570,17 +575,212 @@ fn node_section(node: &NodeOverview) -> Section {
             ],
             rows: repos.iter().map(repo_row).collect(),
         }));
+        for repo in repos {
+            blocks.push(repo_actions(&node.node_id, repo));
+        }
     }
     if let Some(nix) = &node.nix {
         blocks.extend(nix_blocks(nix));
+        blocks.push(nix_actions(&node.node_id, nix));
     }
     if let Some(containers) = &node.incus {
         blocks.push(container_table(containers));
+        for container in containers {
+            blocks.push(container_actions(&node.node_id, container));
+        }
     }
     Section {
         id: format!("node-{}", node.node_id),
         title: node.node_id.clone(),
         blocks,
+    }
+}
+
+fn repo_actions(node_id: &str, repo: &RepoStatus) -> Block {
+    let next_auto_sync = (!repo.auto_sync).to_string();
+    let auto_sync_label = if repo.auto_sync {
+        "Auto-Sync: On"
+    } else {
+        "Auto-Sync: Off"
+    };
+    Block::Actions {
+        title: format!("Repo: {}", repo.name),
+        actions: vec![
+            ActionSpec {
+                id: format!("repo-fetch-{node_id}-{}", repo.name),
+                label: "Fetch".into(),
+                action: "fetch".into(),
+                kind: ActionKind::Trigger,
+                tone: StatusTone::Neutral,
+                fields: vec![
+                    ActionField::hidden("node", node_id),
+                    ActionField::hidden("name", &repo.name),
+                ],
+                opens_drawer: false,
+            },
+            ActionSpec {
+                id: format!("repo-sync-{node_id}-{}", repo.name),
+                label: "Sync".into(),
+                action: "sync".into(),
+                kind: ActionKind::Trigger,
+                tone: StatusTone::Ok,
+                fields: vec![
+                    ActionField::hidden("node", node_id),
+                    ActionField::hidden("name", &repo.name),
+                    ActionField::text("target_sha", "Target SHA", "optional SHA", false),
+                ],
+                opens_drawer: true,
+            },
+            ActionSpec {
+                id: format!("repo-auto-sync-{node_id}-{}", repo.name),
+                label: auto_sync_label.into(),
+                action: "auto-sync".into(),
+                kind: ActionKind::Toggle {
+                    enabled: repo.auto_sync,
+                },
+                tone: if repo.auto_sync {
+                    StatusTone::Ok
+                } else {
+                    StatusTone::Neutral
+                },
+                fields: vec![
+                    ActionField::hidden("node", node_id),
+                    ActionField::hidden("name", &repo.name),
+                    ActionField::hidden("enabled", next_auto_sync),
+                ],
+                opens_drawer: false,
+            },
+        ],
+    }
+}
+
+fn nix_scope_options() -> Vec<(String, String)> {
+    vec![
+        ("system".into(), "System".into()),
+        ("home_manager".into(), "Home Manager".into()),
+        ("both".into(), "Both".into()),
+    ]
+}
+
+fn nix_actions(node_id: &str, nix: &NixStatus) -> Block {
+    let next_auto_update = (!nix.auto_update).to_string();
+    let auto_update_label = if nix.auto_update {
+        "Auto-Update: On"
+    } else {
+        "Auto-Update: Off"
+    };
+    let mut actions = vec![
+        ActionSpec {
+            id: format!("nix-dry-build-{node_id}"),
+            label: "Dry Build".into(),
+            action: "nix-update".into(),
+            kind: ActionKind::Trigger,
+            tone: StatusTone::Neutral,
+            fields: vec![
+                ActionField::hidden("node", node_id),
+                ActionField::hidden("dry_build_only", "true"),
+                ActionField::select("scope", "Scope", nix_scope_options(), "system"),
+                ActionField::text("target_sha", "Target SHA", "optional SHA", false),
+            ],
+            opens_drawer: true,
+        },
+        ActionSpec {
+            id: format!("nix-update-{node_id}"),
+            label: "Update to SHA".into(),
+            action: "nix-update".into(),
+            kind: ActionKind::Trigger,
+            tone: StatusTone::Warn,
+            fields: vec![
+                ActionField::hidden("node", node_id),
+                ActionField::hidden("dry_build_only", "false"),
+                ActionField::select("scope", "Scope", nix_scope_options(), "system"),
+                ActionField::text("target_sha", "Target SHA", "optional SHA", false),
+            ],
+            opens_drawer: true,
+        },
+        ActionSpec {
+            id: format!("nix-auto-update-{node_id}"),
+            label: auto_update_label.into(),
+            action: "auto-update".into(),
+            kind: ActionKind::Toggle {
+                enabled: nix.auto_update,
+            },
+            tone: if nix.auto_update {
+                StatusTone::Ok
+            } else {
+                StatusTone::Neutral
+            },
+            fields: vec![
+                ActionField::hidden("node", node_id),
+                ActionField::hidden("enabled", next_auto_update),
+            ],
+            opens_drawer: false,
+        },
+    ];
+    if let Some(job_id) = &nix.active_job_id {
+        actions.push(ActionSpec {
+            id: format!("nix-job-logs-{node_id}"),
+            label: "View Job Logs".into(),
+            action: "job-logs".into(),
+            kind: ActionKind::OpenJobLogs,
+            tone: StatusTone::Warn,
+            fields: vec![
+                ActionField::hidden("node", node_id),
+                ActionField::hidden("job_id", job_id),
+            ],
+            opens_drawer: true,
+        });
+    }
+    Block::Actions {
+        title: "Nix".into(),
+        actions,
+    }
+}
+
+fn container_actions(node_id: &str, container: &ContainerEntry) -> Block {
+    Block::Actions {
+        title: format!("Container: {}", container.name),
+        actions: vec![
+            ActionSpec {
+                id: format!("incus-snapshot-{node_id}-{}", container.name),
+                label: "Snapshot".into(),
+                action: "incus-snapshot".into(),
+                kind: ActionKind::Trigger,
+                tone: StatusTone::Neutral,
+                fields: vec![
+                    ActionField::hidden("node", node_id),
+                    ActionField::hidden("name", &container.name),
+                    ActionField::text("label", "Label", "snapshot label", true),
+                ],
+                opens_drawer: true,
+            },
+            ActionSpec {
+                id: format!("incus-restore-{node_id}-{}", container.name),
+                label: "Restore".into(),
+                action: "incus-restore".into(),
+                kind: ActionKind::Trigger,
+                tone: StatusTone::Warn,
+                fields: vec![
+                    ActionField::hidden("node", node_id),
+                    ActionField::hidden("name", &container.name),
+                    ActionField::text("snapshot", "Snapshot", "snapshot name", true),
+                ],
+                opens_drawer: true,
+            },
+            ActionSpec {
+                id: format!("incus-update-{node_id}-{}", container.name),
+                label: "Update".into(),
+                action: "incus-update".into(),
+                kind: ActionKind::Trigger,
+                tone: StatusTone::Ok,
+                fields: vec![
+                    ActionField::hidden("node", node_id),
+                    ActionField::hidden("name", &container.name),
+                    ActionField::text("target_sha", "Target SHA", "optional SHA", false),
+                ],
+                opens_drawer: true,
+            },
+        ],
     }
 }
 

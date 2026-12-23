@@ -18,9 +18,9 @@ moco-job = { workspace = true }
 vox = { workspace = true }
 facet = { workspace = true }
 tokio = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 hub = { workspace = true }
 node = { workspace = true }
 moco-hub = { workspace = true }

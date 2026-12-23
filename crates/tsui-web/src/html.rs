@@ -1,13 +1,19 @@
 //! HTML renderer for the generic `tsui-core` [`View`] IR.
 //!
-//! Emits one complete, dark-mode HTML document. Every value from the view is
-//! escaped (`&`, `<`, `>`, `"`, `'`) so untrusted fleet data — repo subjects,
-//! container names, decode errors — can never inject markup.
+//! Emits one complete, dark-mode HTML document with declarative action controls
+//! and a slide-out/bottom Job Log Drawer. Every value from the view is escaped
+//! (`&`, `<`, `>`, `"`, `'`) so untrusted fleet data — repo subjects, container
+//! names, decode errors, action fields — can never inject markup or attributes.
 //!
 //! implements: 1883cbf4100f87096e5c7c99cea2ee950adb71bb3e46f2aea041e2667556cc64@1883cbf4100f87096e5c7c99cea2ee950adb71bb3e46f2aea041e2667556cc64
+//! implements: 2c76289333cf3528feaee872baf0b4e60c99a7e794aa0eda042b14ac640af5b6@2c76289333cf3528feaee872baf0b4e60c99a7e794aa0eda042b14ac640af5b6
 //! task: 864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4@864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4
+//! task: 8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4@8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4
 
-use tsui_core::ui::{Block, Cell, Section, StatusTone, Table, View};
+use tsui_core::ui::{
+    ActionField, ActionFieldKind, ActionKind, ActionSpec, Block, Cell, Section, StatusTone, Table,
+    View,
+};
 
 /// Escape text for safe interpolation into HTML text and attribute contexts.
 pub fn escape(text: &str) -> String {
@@ -34,6 +40,14 @@ fn tone_class(tone: StatusTone) -> &'static str {
     }
 }
 
+fn action_kind_attr(kind: ActionKind) -> &'static str {
+    match kind {
+        ActionKind::Trigger => "trigger",
+        ActionKind::Toggle { .. } => "toggle",
+        ActionKind::OpenJobLogs => "open-job-logs",
+    }
+}
+
 /// Render a [`View`] as a complete HTML document.
 pub fn render_html(view: &View) -> String {
     let mut out = String::new();
@@ -49,8 +63,10 @@ pub fn render_html(view: &View) -> String {
     for section in &view.sections {
         render_section(&mut out, section);
     }
-    out.push_str("</main>\n<script>\n");
-    out.push_str(EVENT_SOURCE_JS);
+    out.push_str("</main>\n");
+    out.push_str(JOB_DRAWER_HTML);
+    out.push_str("<script>\n");
+    out.push_str(CONSOLE_JS);
     out.push_str("</script>\n</body>\n</html>\n");
     out
 }
@@ -116,10 +132,91 @@ fn render_section(out: &mut String, section: &Section) {
                 out.push_str(&escape(text));
                 out.push_str("</p>\n");
             }
-            Block::Actions { .. } => {}
+            Block::Actions { title, actions } => render_actions(out, title, actions),
         }
     }
     out.push_str("</section>\n");
+}
+
+fn render_actions(out: &mut String, title: &str, actions: &[ActionSpec]) {
+    if actions.is_empty() {
+        return;
+    }
+    out.push_str("<div class=\"actions\">\n");
+    if !title.is_empty() {
+        out.push_str("<div class=\"actions-title\">");
+        out.push_str(&escape(title));
+        out.push_str("</div>\n");
+    }
+    out.push_str("<div class=\"actions-row\">\n");
+    for spec in actions {
+        out.push_str("<form class=\"action-form\" id=\"");
+        out.push_str(&escape(&spec.id));
+        out.push_str("\" data-action=\"");
+        out.push_str(&escape(&spec.action));
+        out.push_str("\" data-kind=\"");
+        out.push_str(action_kind_attr(spec.kind));
+        out.push_str("\" data-opens-drawer=\"");
+        out.push_str(if spec.opens_drawer { "true" } else { "false" });
+        out.push_str("\">");
+        for field in &spec.fields {
+            render_action_field(out, field);
+        }
+        out.push_str("<button type=\"submit\" class=\"btn ");
+        out.push_str(tone_class(spec.tone));
+        out.push_str("\">");
+        out.push_str(&escape(&spec.label));
+        out.push_str("</button>");
+        out.push_str("<span class=\"action-msg\" aria-live=\"polite\"></span>");
+        out.push_str("</form>\n");
+    }
+    out.push_str("</div>\n</div>\n");
+}
+
+fn render_action_field(out: &mut String, field: &ActionField) {
+    match &field.kind {
+        ActionFieldKind::Hidden => {
+            out.push_str("<input type=\"hidden\" name=\"");
+            out.push_str(&escape(&field.name));
+            out.push_str("\" value=\"");
+            out.push_str(&escape(&field.value));
+            out.push_str("\">");
+        }
+        ActionFieldKind::Text { placeholder } => {
+            out.push_str("<input type=\"text\" class=\"field-input\" name=\"");
+            out.push_str(&escape(&field.name));
+            out.push_str("\" value=\"");
+            out.push_str(&escape(&field.value));
+            out.push_str("\" placeholder=\"");
+            out.push_str(&escape(placeholder));
+            out.push_str("\" aria-label=\"");
+            out.push_str(&escape(&field.label));
+            out.push('"');
+            if field.required {
+                out.push_str(" required");
+            }
+            out.push('>');
+        }
+        ActionFieldKind::Select { options } => {
+            out.push_str("<select class=\"field-select\" name=\"");
+            out.push_str(&escape(&field.name));
+            out.push_str("\" aria-label=\"");
+            out.push_str(&escape(&field.label));
+            out.push_str("\">");
+            for (val, label) in options {
+                out.push_str("<option value=\"");
+                out.push_str(&escape(val));
+                out.push('"');
+                if val == &field.value {
+                    out.push_str(" selected");
+                }
+                out.push('>');
+                out.push_str(&escape(label));
+                out.push_str("</option>");
+            }
+            out.push_str("</select>");
+        }
+    }
 }
 
 fn render_table(out: &mut String, table: &Table) {
@@ -164,10 +261,26 @@ fn render_cell(out: &mut String, cell: &Cell) {
     }
 }
 
+const JOB_DRAWER_HTML: &str = "\
+<aside id=\"job-drawer\" class=\"drawer\" hidden>
+  <div class=\"drawer-header\">
+    <div class=\"drawer-meta\">
+      <strong id=\"job-drawer-title\">Job Logs</strong>
+      <span id=\"job-drawer-status\" class=\"badge neutral\">idle</span>
+    </div>
+    <div class=\"drawer-controls\">
+      <button type=\"button\" id=\"job-drawer-cancel\" class=\"btn danger\">Cancel</button>
+      <button type=\"button\" id=\"job-drawer-close\" class=\"btn neutral\">Close</button>
+    </div>
+  </div>
+  <pre id=\"job-drawer-log\"></pre>
+</aside>
+";
+
 const CSS: &str = "\
 :root { color-scheme: dark; }
 * { box-sizing: border-box; }
-body { margin: 0; padding: 24px; background: #0d1117; color: #c9d1d9;
+body { margin: 0; padding: 24px 24px 96px; background: #0d1117; color: #c9d1d9;
   font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
   font-size: 14px; line-height: 1.5; }
 header h1 { margin: 0 0 20px; font-size: 22px; font-weight: 600; color: #f0f6fc; }
@@ -193,14 +306,182 @@ th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid #21262d;
   vertical-align: top; }
 th { color: #8b949e; font-weight: 600; font-size: 12px; }
 p.para { margin: 8px 0; color: #c9d1d9; }
+.actions { margin: 8px 0 14px; padding: 10px 12px; background: #0d1117;
+  border: 1px solid #21262d; border-radius: 6px; }
+.actions-title { font-size: 12px; font-weight: 600; color: #8b949e;
+  text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 8px; }
+.actions-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.action-form { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.field-input, .field-select { background: #161b22; color: #c9d1d9;
+  border: 1px solid #30363d; border-radius: 4px; padding: 4px 8px; font-size: 12px; }
+.btn { border: 1px solid #30363d; border-radius: 4px; padding: 4px 10px;
+  font-size: 12px; font-weight: 600; cursor: pointer; }
+.btn.neutral { background: #21262d; color: #c9d1d9; }
+.btn.ok { background: #1f6f3a; color: #dcffe4; border-color: #2ea043; }
+.btn.warn { background: #8a6d1a; color: #fff8c5; border-color: #bb8009; }
+.btn.danger { background: #8b2332; color: #ffdce0; border-color: #f85149; }
+.action-msg { font-size: 12px; color: #8b949e; }
+.drawer { position: fixed; left: 0; right: 0; bottom: 0; height: 42vh;
+  background: #0d1117; border-top: 2px solid #30363d; display: flex;
+  flex-direction: column; z-index: 100; box-shadow: 0 -8px 24px rgba(0,0,0,0.6); }
+.drawer[hidden] { display: none; }
+.drawer-header { display: flex; justify-content: space-between; align-items: center;
+  padding: 10px 16px; background: #161b22; border-bottom: 1px solid #30363d; }
+.drawer-meta { display: flex; gap: 10px; align-items: center; }
+.drawer-controls { display: flex; gap: 8px; }
+#job-drawer-log { flex: 1; margin: 0; padding: 12px 16px; overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.45; white-space: pre-wrap; color: #e6edf3; }
 ";
 
-const EVENT_SOURCE_JS: &str = "\
+const CONSOLE_JS: &str = "\
 (function () {
-  if (!window.EventSource) { return; }
-  var es = new EventSource('/events');
-  es.addEventListener('refresh', function () {
-    if (document.visibilityState === 'visible') { location.reload(); }
+  var drawer = document.getElementById('job-drawer');
+  var drawerTitle = document.getElementById('job-drawer-title');
+  var drawerStatus = document.getElementById('job-drawer-status');
+  var drawerLog = document.getElementById('job-drawer-log');
+  var cancelBtn = document.getElementById('job-drawer-cancel');
+  var closeBtn = document.getElementById('job-drawer-close');
+  var activeStream = null;
+  var activeNode = null;
+  var activeJob = null;
+
+  function setStatus(text, tone) {
+    if (!drawerStatus) { return; }
+    drawerStatus.textContent = text;
+    drawerStatus.className = 'badge ' + (tone || 'neutral');
+  }
+
+  function closeStream() {
+    if (activeStream) {
+      activeStream.close();
+      activeStream = null;
+    }
+  }
+
+  function openJobDrawer(node, jobId) {
+    closeStream();
+    activeNode = node;
+    activeJob = jobId;
+    if (!drawer) { return; }
+    drawer.hidden = false;
+    if (drawerTitle) { drawerTitle.textContent = node + ' · job ' + jobId; }
+    if (drawerLog) { drawerLog.textContent = ''; }
+    setStatus('connecting', 'warn');
+    if (cancelBtn) { cancelBtn.disabled = false; }
+
+    var url = '/api/jobs/' + encodeURIComponent(node) + '/' + encodeURIComponent(jobId) + '/stream?offset=0';
+    var es = new EventSource(url);
+    activeStream = es;
+    es.addEventListener('log', function (ev) {
+      try {
+        var chunk = JSON.parse(ev.data);
+        if (chunk.skipped > 0 && drawerLog) {
+          drawerLog.textContent += '[skipped ' + chunk.skipped + ' bytes]\\n';
+        }
+        if (chunk.text && drawerLog) {
+          drawerLog.textContent += chunk.text;
+          drawerLog.scrollTop = drawerLog.scrollHeight;
+        }
+        if (chunk.status) { setStatus(chunk.status, chunk.terminal ? 'ok' : 'warn'); }
+      } catch (_e) {}
+    });
+    es.addEventListener('done', function (ev) {
+      try {
+        var chunk = JSON.parse(ev.data);
+        var ok = chunk.status === 'Done' && (chunk.exit_code === 0 || chunk.exit_code === null || chunk.exit_code === undefined);
+        setStatus(chunk.status || 'done', ok ? 'ok' : 'danger');
+      } catch (_e) {
+        setStatus('done', 'ok');
+      }
+      if (cancelBtn) { cancelBtn.disabled = true; }
+      closeStream();
+    });
+    es.addEventListener('error', function () {
+      if (activeStream === es) {
+        setStatus('stream closed', 'danger');
+        closeStream();
+      }
+    });
+  }
+
+  if (closeBtn) {
+    closeBtn.addEventListener('click', function () {
+      closeStream();
+      if (drawer) { drawer.hidden = true; }
+    });
+  }
+
+  if (cancelBtn) {
+    cancelBtn.addEventListener('click', function () {
+      if (!activeNode || !activeJob) { return; }
+      cancelBtn.disabled = true;
+      var url = '/api/jobs/' + encodeURIComponent(activeNode) + '/' + encodeURIComponent(activeJob) + '/kill';
+      fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+        .then(function (r) {
+          if (!r.ok) { setStatus('cancel failed (' + r.status + ')', 'danger'); }
+        })
+        .catch(function () { setStatus('cancel failed', 'danger'); });
+    });
+  }
+
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target;
+    if (!form || !form.classList || !form.classList.contains('action-form')) { return; }
+    ev.preventDefault();
+    var action = form.getAttribute('data-action');
+    var kind = form.getAttribute('data-kind');
+    var msgEl = form.querySelector('.action-msg');
+    var payload = {};
+    var elements = form.elements;
+    for (var i = 0; i < elements.length; i++) {
+      var el = elements[i];
+      if (!el.name) { continue; }
+      var val = el.value;
+      if (el.name === 'enabled' || el.name === 'dry_build_only') {
+        payload[el.name] = val === 'true';
+      } else if (val !== '' || el.required) {
+        payload[el.name] = val;
+      }
+    }
+    if (kind === 'open-job-logs') {
+      if (payload.node && payload.job_id) {
+        openJobDrawer(payload.node, payload.job_id);
+      }
+      return;
+    }
+    if (msgEl) { msgEl.textContent = 'running...'; }
+    fetch('/api/actions/' + encodeURIComponent(action), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+      .then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (!res.ok) {
+            if (msgEl) { msgEl.textContent = data.error || ('error ' + res.status); }
+            return;
+          }
+          if (data.job_id && payload.node) {
+            if (msgEl) { msgEl.textContent = 'job ' + data.job_id; }
+            openJobDrawer(payload.node, data.job_id);
+          } else {
+            if (msgEl) { msgEl.textContent = 'ok'; }
+          }
+        });
+      })
+      .catch(function () {
+        if (msgEl) { msgEl.textContent = 'request failed'; }
+      });
   });
+
+  if (window.EventSource) {
+    var refreshEs = new EventSource('/events');
+    refreshEs.addEventListener('refresh', function () {
+      if (document.visibilityState === 'visible' && (!drawer || drawer.hidden)) {
+        location.reload();
+      }
+    });
+  }
 })();
 ";
