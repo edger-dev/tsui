@@ -181,3 +181,38 @@ fn tsui_core_and_tsui_web_do_not_depend_on_hub() {
         );
     }
 }
+
+#[test]
+fn packaging_modules_exist_and_have_no_kudo_dependency() {
+    let packaging = repo_root()
+        .join("crates")
+        .join("hub-console")
+        .join("packaging");
+    for name in ["nixos-module.nix", "home-module.nix"] {
+        let path = packaging.join(name);
+        let text =
+            fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        assert!(
+            text.contains("services.hub-console"),
+            "{name} must declare the services.hub-console module"
+        );
+        assert!(!text.contains("kudo"), "{name} must not reference kudo");
+    }
+}
+
+#[test]
+fn flake_exports_hub_console_modules_and_extra_src() {
+    let flake = fs::read_to_string(repo_root().join("flake.nix")).expect("read flake.nix");
+    assert!(
+        flake.contains("nixosModules.hub-console"),
+        "flake.nix must export nixosModules.hub-console"
+    );
+    assert!(
+        flake.contains("homeModules.hub-console"),
+        "flake.nix must export homeModules.hub-console"
+    );
+    assert!(
+        flake.contains("crates/hub-console/packaging"),
+        "flake.nix must include crates/hub-console/packaging in rust.extraSrc"
+    );
+}
