@@ -18,8 +18,29 @@
           };
           kinora = {};
         };
+
+      # The crane build runs `cargo test` in its check phase, and the
+      # `hub-console` end-to-end test shells out to `git` (real repo fixtures +
+      # `moco-repo`/`moco-nix` operations). `git` is not in the crane sandbox's
+      # default `nativeBuildInputs`, so wire it into every package and check.
+      withTestTools = system: drv:
+        drv.overrideAttrs (old: {
+          nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
+            jig.inputs.nixpkgs.legacyPackages.${system}.git
+          ];
+        });
+
+      packages = builtins.mapAttrs
+        (system: byName: builtins.mapAttrs (_: withTestTools system) byName)
+        workspace.packages;
+
+      checks = builtins.mapAttrs
+        (system: byName: builtins.mapAttrs (_: withTestTools system) byName)
+        workspace.checks;
     in
     workspace // {
+      inherit packages checks;
+
       # hub-console as a NixOS system service; see the module for options.
       nixosModules.hub-console = { lib, pkgs, ... }: {
         imports = [ ./crates/hub-console/packaging/nixos-module.nix ];
