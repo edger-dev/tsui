@@ -798,7 +798,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 [[package]]
 name = "hub"
 version = "0.0.0"
-source = "git+https://github.com/edger-dev/hub?rev=c8d8fba#c8d8fba62bbfd3e638fe36f1d0de001469265474"
+source = "git+https://github.com/edger-dev/hub?rev=786b9ed#786b9edfa6e5c866c15b423170497999b6903a00"
 dependencies = [
  "hub-protocol",
  "rustls",
@@ -830,7 +830,7 @@ dependencies = [
 [[package]]
 name = "hub-protocol"
 version = "0.0.0"
-source = "git+https://github.com/edger-dev/hub?rev=c8d8fba#c8d8fba62bbfd3e638fe36f1d0de001469265474"
+source = "git+https://github.com/edger-dev/hub?rev=786b9ed#786b9edfa6e5c866c15b423170497999b6903a00"
 dependencies = [
  "facet 0.50.0-rc.5",
  "ring",
@@ -986,7 +986,7 @@ dependencies = [
 [[package]]
 name = "moco-core"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
+source = "git+https://github.com/edger-dev/moco?rev=a85ab21#a85ab214d91ff642fe11a42562e8baf5078ee29e"
 dependencies = [
  "facet 0.43.2",
  "moco-internals",
@@ -996,7 +996,7 @@ dependencies = [
 [[package]]
 name = "moco-hub"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
+source = "git+https://github.com/edger-dev/moco?rev=a85ab21#a85ab214d91ff642fe11a42562e8baf5078ee29e"
 dependencies = [
  "hub-protocol",
  "moco-incus",
@@ -1011,7 +1011,7 @@ dependencies = [
 [[package]]
 name = "moco-incus"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
+source = "git+https://github.com/edger-dev/moco?rev=a85ab21#a85ab214d91ff642fe11a42562e8baf5078ee29e"
 dependencies = [
  "facet 0.43.2",
  "facet-styx",
@@ -1023,7 +1023,7 @@ dependencies = [
 [[package]]
 name = "moco-internals"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
+source = "git+https://github.com/edger-dev/moco?rev=a85ab21#a85ab214d91ff642fe11a42562e8baf5078ee29e"
 dependencies = [
  "facet 0.43.2",
  "facet-styx",
@@ -1033,9 +1033,11 @@ dependencies = [
 [[package]]
 name = "moco-job"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
+source = "git+https://github.com/edger-dev/moco?rev=a85ab21#a85ab214d91ff642fe11a42562e8baf5078ee29e"
 dependencies = [
  "facet 0.43.2",
+ "facet-format 0.43.2",
+ "facet-reflect 0.43.2",
  "facet-styx",
  "moco-core",
  "nix",
@@ -1045,7 +1047,7 @@ dependencies = [
 [[package]]
 name = "moco-macros"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
+source = "git+https://github.com/edger-dev/moco?rev=a85ab21#a85ab214d91ff642fe11a42562e8baf5078ee29e"
 dependencies = [
  "moco-internals",
 ]
@@ -1053,7 +1055,7 @@ dependencies = [
 [[package]]
 name = "moco-nix"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
+source = "git+https://github.com/edger-dev/moco?rev=a85ab21#a85ab214d91ff642fe11a42562e8baf5078ee29e"
 dependencies = [
  "facet 0.43.2",
  "facet-styx",
@@ -1064,7 +1066,7 @@ dependencies = [
 [[package]]
 name = "moco-repo"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=bb1cf93#bb1cf934663328af66ca0177239705aa1fd2332e"
+source = "git+https://github.com/edger-dev/moco?rev=a85ab21#a85ab214d91ff642fe11a42562e8baf5078ee29e"
 dependencies = [
  "facet 0.43.2",
  "facet-styx",
@@ -1093,7 +1095,7 @@ dependencies = [
 [[package]]
 name = "node"
 version = "0.0.0"
-source = "git+https://github.com/edger-dev/hub?rev=c8d8fba#c8d8fba62bbfd3e638fe36f1d0de001469265474"
+source = "git+https://github.com/edger-dev/hub?rev=786b9ed#786b9edfa6e5c866c15b423170497999b6903a00"
 dependencies = [
  "facet 0.50.0-rc.5",
  "facet-json",

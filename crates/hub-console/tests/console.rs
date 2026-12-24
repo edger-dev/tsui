@@ -51,6 +51,7 @@ fn nix(generation: u64) -> NixStatus {
         home_manager: None,
         auto_update: false,
         active_job_id: None,
+        pending_rollback: None,
     }
 }
 
@@ -455,6 +456,7 @@ async fn console_executes_actions_and_streams_job_logs_end_to_end() {
                 system_switch: vec![fake_switch.to_string_lossy().into_owned()],
                 home_manager_build: vec![],
                 home_manager_switch: vec![],
+                ..Default::default()
             }),
             ..Default::default()
         })

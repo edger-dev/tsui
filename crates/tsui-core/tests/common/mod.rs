@@ -60,6 +60,7 @@ pub fn nix_status(generation: u64) -> NixStatus {
         home_manager: None,
         auto_update: false,
         active_job_id: None,
+        pending_rollback: None,
     }
 }
 

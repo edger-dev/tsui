@@ -143,12 +143,22 @@ fn nix_status_json(nix: &moco_nix::schema::NixStatus) -> serde_json::Value {
         }),
         None => serde_json::Value::Null,
     };
+    let rollback_json = |info: &Option<moco_nix::schema::PendingRollbackInfo>| match info {
+        Some(r) => serde_json::json!({
+            "timer_unit": r.timer_unit,
+            "deadline_unix_secs": r.deadline_unix_secs,
+            "require_external_confirm": r.require_external_confirm,
+            "previous_system": r.previous_system,
+        }),
+        None => serde_json::Value::Null,
+    };
     serde_json::json!({
         "platform": format!("{:?}", nix.platform),
         "system": gen_json(&nix.system),
         "home_manager": gen_json(&nix.home_manager),
         "auto_update": nix.auto_update,
         "active_job_id": nix.active_job_id,
+        "pending_rollback": rollback_json(&nix.pending_rollback),
     })
 }
 
@@ -222,6 +232,7 @@ impl ActionHandler for HubActionHandler {
                 target_sha: req.target_sha,
                 scope,
                 dry_build_only: req.dry_build_only,
+                rollback_timeout_secs: None,
             })
             .map_err(encode_err)?;
             let raw = self
