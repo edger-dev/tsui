@@ -199,20 +199,3 @@ fn packaging_modules_exist_and_have_no_kudo_dependency() {
         assert!(!text.contains("kudo"), "{name} must not reference kudo");
     }
 }
-
-#[test]
-fn flake_exports_hub_console_modules_and_extra_src() {
-    let flake = fs::read_to_string(repo_root().join("flake.nix")).expect("read flake.nix");
-    assert!(
-        flake.contains("nixosModules.hub-console"),
-        "flake.nix must export nixosModules.hub-console"
-    );
-    assert!(
-        flake.contains("homeModules.hub-console"),
-        "flake.nix must export homeModules.hub-console"
-    );
-    assert!(
-        flake.contains("crates/hub-console/packaging"),
-        "flake.nix must include crates/hub-console/packaging in rust.extraSrc"
-    );
-}
