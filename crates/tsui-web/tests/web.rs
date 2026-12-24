@@ -404,8 +404,8 @@ impl tsui_web::ActionHandler for MockActionHandler {
         req: tsui_web::NixUpdateRequest,
     ) -> tsui_web::BoxFuture<'_, Result<tsui_web::JobStarted, tsui_web::ActionError>> {
         self.state.lock().unwrap().calls.push(format!(
-            "nix-update:{}:{:?}:{}:{:?}",
-            req.node, req.scope, req.dry_build_only, req.target_sha
+            "nix-update:{}:{:?}:{}:{:?}:{:?}",
+            req.node, req.scope, req.dry_build_only, req.target_sha, req.rollback_timeout_secs
         ));
         Box::pin(async {
             Ok(tsui_web::JobStarted {
@@ -426,6 +426,22 @@ impl tsui_web::ActionHandler for MockActionHandler {
         Box::pin(async move {
             Ok(tsui_web::AutoUpdateReply {
                 nix: serde_json::json!({ "auto_update": req.enabled }),
+            })
+        })
+    }
+
+    fn confirm(
+        &self,
+        req: tsui_web::ConfirmRequest,
+    ) -> tsui_web::BoxFuture<'_, Result<tsui_web::ConfirmReply, tsui_web::ActionError>> {
+        self.state
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("confirm:{}:{}", req.node, req.token));
+        Box::pin(async {
+            Ok(tsui_web::ConfirmReply {
+                nix: serde_json::json!({ "pending_rollback": null }),
             })
         })
     }
@@ -779,6 +795,137 @@ async fn job_routes_list_tail_stream_sse_and_kill() {
     assert_eq!(
         mock_state.lock().unwrap().killed,
         vec![("edger".to_string(), "job-1".to_string())]
+    );
+
+    server.abort();
+}
+
+#[test]
+fn render_html_renders_pending_rollback_banner_and_confirm_form_xss_safe() {
+    // implements: cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a@cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a
+    // task: a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3@a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3
+    use tsui_core::ui::{ActionField, ActionKind, ActionSpec};
+
+    let view = View {
+        title: "Tsui Fleet".into(),
+        sections: vec![Section {
+            id: "node-edger".into(),
+            title: "edger".into(),
+            blocks: vec![
+                Block::KeyValue(KeyValue {
+                    key: "rollback timer".into(),
+                    value: "<script>timer</script>".into(),
+                    tone: Some(StatusTone::Warn),
+                }),
+                Block::KeyValue(KeyValue {
+                    key: "previous system".into(),
+                    value: "/nix/store/<img src=x onerror=alert(1)>".into(),
+                    tone: None,
+                }),
+                Block::Actions {
+                    title: "Pending rollback".into(),
+                    actions: vec![ActionSpec {
+                        id: "nix-confirm-edger".into(),
+                        label: "Confirm Update".into(),
+                        action: "confirm".into(),
+                        kind: ActionKind::Trigger,
+                        tone: StatusTone::Warn,
+                        fields: vec![
+                            ActionField::hidden("node", "edger"),
+                            ActionField::text("token", "Confirmation token", "enter token", true),
+                        ],
+                        opens_drawer: false,
+                    }],
+                },
+            ],
+        }],
+    };
+    let html = render_html(&view);
+    assert!(
+        !html.contains("<script>timer</script>"),
+        "timer XSS escaped"
+    );
+    assert!(
+        !html.contains("<img src=x onerror=alert(1)>"),
+        "prev system XSS escaped"
+    );
+    assert!(html.contains("rollback timer"), "banner key rendered");
+    assert!(
+        html.contains("data-action=\"confirm\""),
+        "confirm form rendered"
+    );
+    assert!(
+        html.contains("Confirm Update"),
+        "Confirm Update button rendered"
+    );
+    assert!(html.contains("name=\"token\""), "token input rendered");
+    assert!(html.contains("required"), "token input required");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn confirm_action_and_rollback_timeout_secs_dispatch_to_handler() {
+    // implements: cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a@cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a
+    // task: a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3@a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3
+    let (store, tx) = test_state();
+    let (mock, mock_state) = MockActionHandler::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = ConsoleState::with_actions(Arc::clone(&store), tx, Arc::new(mock));
+    let server = tokio::spawn(serve(listener, state));
+
+    // POST /api/actions/confirm with a token.
+    let res = post_json(
+        addr,
+        "/api/actions/confirm",
+        r#"{"node":"edger","token":"secret-token"}"#,
+    )
+    .await;
+    assert!(res.starts_with("HTTP/1.1 200"), "confirm status: {res}");
+    let json: serde_json::Value = serde_json::from_str(response_body(&res)).expect("json");
+    assert_eq!(json["ok"], true);
+    assert!(
+        !response_body(&res).contains("secret-token"),
+        "token must never be echoed in the reply: {}",
+        response_body(&res)
+    );
+
+    // Missing token -> 400.
+    let missing = post_json(addr, "/api/actions/confirm", r#"{"node":"edger"}"#).await;
+    assert!(
+        missing.starts_with("HTTP/1.1 400"),
+        "missing token must be 400: {missing}"
+    );
+
+    // Oversized confirm body -> 413.
+    let huge_len = tsui_web::MAX_BODY_BYTES + 1;
+    let huge_req = format!(
+        "POST /api/actions/confirm HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {huge_len}\r\nConnection: close\r\n\r\n"
+    );
+    let too_large = raw_request(addr, &huge_req).await;
+    assert!(
+        too_large.starts_with("HTTP/1.1 413"),
+        "oversized confirm body must be 413: {too_large}"
+    );
+
+    // POST /api/actions/nix-update with rollback_timeout_secs.
+    let res = post_json(
+        addr,
+        "/api/actions/nix-update",
+        r#"{"node":"edger","scope":"system","dry_build_only":false,"rollback_timeout_secs":120}"#,
+    )
+    .await;
+    assert!(res.starts_with("HTTP/1.1 200"), "nix-update status: {res}");
+
+    let calls = mock_state.lock().unwrap().calls.clone();
+    assert!(
+        calls.contains(&"confirm:edger:secret-token".to_string()),
+        "confirm handler received node+token: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.contains("nix-update:edger:System:false:None:Some(120)")),
+        "nix-update handler received rollback_timeout_secs: {calls:?}"
     );
 
     server.abort();

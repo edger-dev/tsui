@@ -130,6 +130,8 @@ pub struct NixUpdateRequest {
     pub scope: NixUpdateScope,
     /// If true, run build only and skip switch.
     pub dry_build_only: bool,
+    /// Optional Tier 2 rollback timeout in seconds (0 is rejected upstream).
+    pub rollback_timeout_secs: Option<u64>,
 }
 
 /// Request for `POST /api/actions/auto-update`.
@@ -144,6 +146,22 @@ pub struct AutoUpdateRequest {
 /// Reply for `POST /api/actions/auto-update`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoUpdateReply {
+    /// JSON representation of the updated Nix status.
+    pub nix: serde_json::Value,
+}
+
+/// Request for `POST /api/actions/confirm`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmRequest {
+    /// Target node id.
+    pub node: String,
+    /// Confirmation token for the armed Tier 2 rollback timer.
+    pub token: String,
+}
+
+/// Reply for `POST /api/actions/confirm`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmReply {
     /// JSON representation of the updated Nix status.
     pub nix: serde_json::Value,
 }
@@ -261,6 +279,16 @@ pub trait ActionHandler: Send + Sync {
         &self,
         req: AutoUpdateRequest,
     ) -> BoxFuture<'_, Result<AutoUpdateReply, ActionError>>;
+
+    /// Confirm a pending Tier 2 rollback update on a node.
+    fn confirm(&self, req: ConfirmRequest) -> BoxFuture<'_, Result<ConfirmReply, ActionError>> {
+        let _ = req;
+        Box::pin(async {
+            Err(ActionError::NotImplemented(
+                "confirm is not implemented".to_string(),
+            ))
+        })
+    }
 
     /// Start an Incus container snapshot job on a node.
     fn incus_snapshot(

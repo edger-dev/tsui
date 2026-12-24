@@ -27,9 +27,10 @@ pub mod server;
 
 pub use actions::{
     ActionError, ActionHandler, AutoSyncReply, AutoSyncRequest, AutoUpdateReply, AutoUpdateRequest,
-    BoxFuture, FetchActionReply, FetchActionRequest, IncusRestoreRequest, IncusSnapshotRequest,
-    IncusUpdateRequest, JobKilled, JobListItem, JobListReply, JobLogChunk, JobStarted,
-    NixUpdateRequest, NixUpdateScope, ReadOnlyActions, SyncActionRequest,
+    BoxFuture, ConfirmReply, ConfirmRequest, FetchActionReply, FetchActionRequest,
+    IncusRestoreRequest, IncusSnapshotRequest, IncusUpdateRequest, JobKilled, JobListItem,
+    JobListReply, JobLogChunk, JobStarted, NixUpdateRequest, NixUpdateScope, ReadOnlyActions,
+    SyncActionRequest,
 };
 pub use html::{escape, render_html};
 pub use server::{ConsoleState, MAX_BODY_BYTES, serve};

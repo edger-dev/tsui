@@ -747,3 +747,273 @@ async fn console_executes_actions_and_streams_job_logs_end_to_end() {
     console_server.abort();
     hub_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn console_renders_pending_rollback_and_confirms_via_nix_rpc() {
+    // implements: cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a@cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a
+    // task: a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3@a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use hub_protocol::{LinkLabel, NodeId};
+    use moco_hub::{
+        FleetStatusPublisher, JobConnector, NixConnector, SharedConnector, status_trigger_channel,
+    };
+    use moco_job::JobRegistry;
+    use moco_nix::wire::UpdateRequest as NixUpdateWire;
+    use moco_nix::{NixCommands, NixConfig, NixEngine};
+    use node::{Connectors, HubEndpoint, NodeConfig};
+
+    let tmp = TestTempDir::new("e2e-rollback");
+
+    // Fake Tier 2 commands: build, test, boot, arm/cancel rollback.
+    let sys_profiles = tmp.path().join("nix-profiles");
+    std::fs::create_dir(&sys_profiles).expect("mkdir profiles");
+    let store_path =
+        "/nix/store/wygfia4srpscy67q3ih1dn5n1b4gbqwl-nixos-system-test-27.05.20261209.a349d4b";
+    let current_system = tmp.path().join("current-system");
+    symlink(store_path, &current_system).expect("symlink current");
+    symlink(store_path, sys_profiles.join("system-36-link")).expect("symlink 36");
+
+    let script = |name: &str, body: &str| -> String {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        path.to_string_lossy().into_owned()
+    };
+    let build_cmd = script("fake-build.sh", "echo fake-tier2-build-ok");
+    let test_cmd = script("fake-test.sh", "echo fake-tier2-test-ok");
+    let boot_cmd = script("fake-boot.sh", "echo fake-tier2-boot-ok");
+    let arm_cmd = script("fake-arm.sh", "echo armed-{timer_unit}-{timeout_secs}");
+    let cancel_cmd = script("fake-cancel.sh", "echo cancelled-{timer_unit}");
+
+    let jobs = Arc::new(JobRegistry::ungoverned().expect("job registry"));
+    let nix_engine = Arc::new(
+        NixEngine::new(NixConfig {
+            platform: Platform::NixOS,
+            current_system: Some(current_system),
+            system_profiles_dir: Some(sys_profiles),
+            home_manager_profile: None,
+            auto_update: false,
+            flake_repo: None,
+            commands: Some(NixCommands {
+                system_build: vec![build_cmd.clone()],
+                system_switch: vec![],
+                home_manager_build: vec![],
+                home_manager_switch: vec![],
+                test_cmd: vec![test_cmd.clone()],
+                boot_cmd: vec![boot_cmd.clone()],
+                arm_rollback_cmd: vec![arm_cmd.clone()],
+                cancel_rollback_cmd: vec![cancel_cmd.clone()],
+            }),
+            require_external_confirm: true,
+            ..Default::default()
+        })
+        .with_jobs(Arc::clone(&jobs)),
+    );
+
+    // Spin up the hub + node.
+    let hub_listener = HubListener::bind("127.0.0.1:0").await.expect("bind hub");
+    let hub_addr = hub_listener.local_addr().to_string();
+    let hub_task = tokio::spawn(hub_listener.serve(ServedHub::new()));
+
+    let (trigger, mut trigger_rx) = status_trigger_channel();
+    let nix_conn: Arc<dyn node::connector::Connector> =
+        Arc::new(NixConnector::new("nix-0", Arc::clone(&nix_engine)).with_status_trigger(trigger));
+
+    let mut connectors = Connectors::new();
+    connectors.register(Box::new(SharedConnector(Arc::clone(&nix_conn))));
+    connectors.register(Box::new(JobConnector::new("jobs-0", Arc::clone(&jobs))));
+    let descriptors = connectors.descriptors();
+    let connectors = Arc::new(connectors);
+
+    let node_id = "fleet-rollback";
+    let publisher =
+        Arc::new(FleetStatusPublisher::new(node_id).with_cell("nix", Arc::clone(&nix_conn)));
+
+    let endpoint = HubEndpoint(format!("tcp://{hub_addr}"));
+    let node_cfg = NodeConfig::new(
+        NodeId(node_id.to_string()),
+        LinkLabel::stable(),
+        Some(endpoint.clone()),
+        descriptors,
+        "0.1.0-dev".to_string(),
+    )
+    .expect("node config");
+
+    let link = node::tcp::dial(&endpoint)
+        .await
+        .expect("dial hub")
+        .expect("connected");
+    let node_connection = node::serve_and_register_with(link, &node_cfg, Arc::clone(&connectors))
+        .await
+        .expect("register node");
+
+    let pub_conn = node_connection.clone();
+    let pub_cfg = node_cfg.clone();
+    let pub_task = tokio::spawn(async move {
+        moco_hub::run_connected_session(
+            &pub_conn,
+            &pub_cfg,
+            &publisher,
+            Duration::from_secs(60),
+            &mut trigger_rx,
+        )
+        .await
+    });
+
+    // Start hub-console with the action handler wired to the shared client.
+    let store = Arc::new(tokio::sync::RwLock::new(FleetStore::new()));
+    let (updates, _rx) = tokio::sync::broadcast::channel(64);
+    let shared_client: hub_console::SharedHubClient = Arc::new(tokio::sync::RwLock::new(None));
+    let action_handler = Arc::new(hub_console::HubActionHandler::new(Arc::clone(
+        &shared_client,
+    )));
+    let state = ConsoleState::with_actions(Arc::clone(&store), updates.clone(), action_handler);
+
+    let console_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind console");
+    let console_addr = console_listener.local_addr().expect("console addr");
+    let console_server = tokio::spawn(tsui_web::serve(console_listener, state));
+
+    let subscriber = tokio::spawn(hub_console::run_subscriber_with_client(
+        hub_addr.clone(),
+        None,
+        Arc::clone(&store),
+        updates.clone(),
+        Arc::clone(&shared_client),
+    ));
+
+    eventually(|| {
+        let shared_client = Arc::clone(&shared_client);
+        let store = Arc::clone(&store);
+        async move {
+            shared_client.read().await.is_some() && store.read().await.node_state(node_id).is_some()
+        }
+    })
+    .await;
+
+    // Arm the Tier 2 rollback through the `nix-0` connector's wire surface
+    // (the console discards the confirm token, which must never appear on the
+    // wire/HTML/JSON).
+    let update_reply = nix_conn
+        .call(
+            "update",
+            &moco_nix::wire::encode(&NixUpdateWire {
+                target_sha: None,
+                scope: moco_nix::schema::UpdateScope::System,
+                dry_build_only: false,
+                rollback_timeout_secs: Some(30),
+            })
+            .expect("encode update request"),
+        )
+        .expect("arm tier2 update via nix-0 connector");
+    let update_reply: moco_nix::wire::UpdateReply =
+        moco_nix::wire::decode(&update_reply).expect("decode update reply");
+    let confirm_token = update_reply
+        .confirm_token
+        .expect("external-confirm token issued");
+
+    // Wait for the job to finish and the pending_rollback snapshot to be
+    // republished and land in the console store.
+    eventually(|| async {
+        let fleet = json_body(&get(console_addr, "/api/fleet.json").await);
+        fleet["nodes"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|n| n["node_id"] == node_id))
+            .is_some_and(|n| !n["nix"]["pending_rollback"].is_null())
+    })
+    .await;
+
+    // /api/fleet.json and / HTML both expose pending_rollback but never the token.
+    let fleet_text = get(console_addr, "/api/fleet.json").await;
+    let fleet = json_body(&fleet_text);
+    let node_json = fleet["nodes"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|n| n["node_id"] == node_id))
+        .expect("node in fleet");
+    assert_eq!(
+        node_json["nix"]["pending_rollback"]["require_external_confirm"],
+        true
+    );
+    assert!(
+        node_json["nix"]["pending_rollback"]["timer_unit"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        node_json["nix"]["pending_rollback"]["previous_system"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        !fleet_text.contains(&confirm_token),
+        "fleet.json must never expose the confirm token"
+    );
+    let html = get(console_addr, "/").await;
+    assert!(html.starts_with("HTTP/1.1 200"), "html: {html}");
+    assert!(
+        html.contains("Confirm Update"),
+        "Confirm Update control in HTML"
+    );
+    assert!(html.contains("name=\"token\""), "token input in HTML");
+    assert!(
+        !html.contains(&confirm_token),
+        "HTML must never expose the confirm token"
+    );
+
+    // Wrong token → clean error, pending rollback still present.
+    let wrong = post_json(
+        console_addr,
+        "/api/actions/confirm",
+        &format!(r#"{{"node":"{node_id}","token":"definitely-wrong"}}"#),
+    )
+    .await;
+    assert!(
+        wrong.starts_with("HTTP/1.1 400"),
+        "wrong token must be a clean 400: {wrong}"
+    );
+    let wrong_body = json_body(&wrong);
+    assert!(
+        wrong_body["error"].as_str().is_some(),
+        "wrong token error is JSON: {wrong}"
+    );
+    assert!(
+        !wrong.contains(&confirm_token),
+        "error reply must not echo the real token"
+    );
+
+    // Valid token → succeeds via `nix-0 confirm` and clears the pending rollback.
+    let ok = post_json(
+        console_addr,
+        "/api/actions/confirm",
+        &format!(r#"{{"node":"{node_id}","token":"{confirm_token}"}}"#),
+    )
+    .await;
+    assert!(
+        ok.starts_with("HTTP/1.1 200"),
+        "valid confirm must succeed: {ok}"
+    );
+    let ok_body = json_body(&ok);
+    assert_eq!(ok_body["ok"], true);
+    assert!(
+        !ok.contains(&confirm_token),
+        "reply must not echo the token"
+    );
+
+    eventually(|| async {
+        let fleet = json_body(&get(console_addr, "/api/fleet.json").await);
+        fleet["nodes"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|n| n["node_id"] == node_id))
+            .is_some_and(|n| n["nix"]["pending_rollback"].is_null())
+    })
+    .await;
+
+    let _ = node_connection.shutdown();
+    pub_task.abort();
+    subscriber.abort();
+    console_server.abort();
+    hub_task.abort();
+}

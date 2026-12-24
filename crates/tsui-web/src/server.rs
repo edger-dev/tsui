@@ -385,6 +385,7 @@ async fn dispatch_action(
                     target_sha,
                     scope,
                     dry_build_only,
+                    rollback_timeout_secs: None,
                 })
                 .await?;
             Ok(serde_json::json!({ "job_id": reply.job_id }).to_string())

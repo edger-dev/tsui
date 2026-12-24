@@ -772,3 +772,205 @@ fn render_view_emits_declarative_actions_for_repos_nix_and_incus() {
         "node without active_job_id must not emit View Job Logs button"
     );
 }
+
+fn pending_rollback_info() -> moco_nix::schema::PendingRollbackInfo {
+    moco_nix::schema::PendingRollbackInfo {
+        timer_unit: "moco-nix-rollback-1234-0".into(),
+        deadline_unix_secs: 1_800_000_000,
+        require_external_confirm: true,
+        previous_system: "/nix/store/previous-nixos-system".into(),
+    }
+}
+
+#[test]
+fn fleet_store_retains_and_clears_pending_rollback() {
+    // implements: cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a@cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a
+    // task: a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3@a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3
+    let mut store = FleetStore::new();
+    let mut nix = nix_status(36);
+    nix.pending_rollback = Some(pending_rollback_info());
+    store.apply_fleet_event("fleet.edger.nix", &nix_payload(&nix), 100, true);
+
+    let overview = store.overview();
+    let edger = node(&overview, "edger");
+    let pending = edger
+        .nix
+        .as_ref()
+        .and_then(|n| n.pending_rollback.clone())
+        .expect("pending_rollback retained from fleet.<node>.nix");
+    assert_eq!(pending.timer_unit, "moco-nix-rollback-1234-0");
+    assert_eq!(pending.deadline_unix_secs, 1_800_000_000);
+    assert!(pending.require_external_confirm);
+    assert_eq!(pending.previous_system, "/nix/store/previous-nixos-system");
+
+    // A later snapshot without pending_rollback clears it.
+    store.apply_fleet_event("fleet.edger.nix", &nix_payload(&nix_status(36)), 200, true);
+    let overview = store.overview();
+    assert!(
+        node(&overview, "edger")
+            .nix
+            .as_ref()
+            .and_then(|n| n.pending_rollback.clone())
+            .is_none(),
+        "snapshot without pending_rollback clears retained pending rollback"
+    );
+}
+
+#[test]
+fn render_view_emits_pending_rollback_banner_and_confirm_update_action() {
+    // implements: cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a@cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a
+    // task: a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3@a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3
+    use tsui_core::ui::{ActionFieldKind, ActionKind};
+
+    let mut store = FleetStore::new();
+    store.apply_topology_snapshot(
+        &[NodeRef {
+            node_id: "edger".into(),
+            links: vec!["stable".into()],
+        }],
+        100,
+    );
+    let mut nix = nix_status(36);
+    nix.pending_rollback = Some(pending_rollback_info());
+    store.apply_fleet_event("fleet.edger.nix", &nix_payload(&nix), 100, true);
+    // A peer with no pending rollback.
+    store.apply_fleet_event("fleet.sora.nix", &nix_payload(&nix_status(3)), 100, true);
+
+    let view = render_view(&store.overview());
+    let edger = view
+        .sections
+        .iter()
+        .find(|s| s.id == "node-edger")
+        .expect("edger section");
+
+    // Banner: KeyValue entries for timer unit, deadline, previous system, and
+    // external-confirm indicator.
+    let kvs: Vec<(&str, &str)> = edger
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::KeyValue(kv) => Some((kv.key.as_str(), kv.value.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        kvs.iter()
+            .any(|(k, v)| k.contains("rollback timer") && v.contains("moco-nix-rollback-1234-0")),
+        "banner names the timer unit: {kvs:?}"
+    );
+    assert!(
+        kvs.iter()
+            .any(|(k, v)| k.contains("rollback deadline") && v.contains("1800000000")),
+        "banner renders the deadline: {kvs:?}"
+    );
+    assert!(
+        kvs.iter().any(|(k, v)| k.contains("previous system")
+            && v.contains("/nix/store/previous-nixos-system")),
+        "banner renders the previous system: {kvs:?}"
+    );
+    assert!(
+        kvs.iter()
+            .any(|(k, v)| k.contains("external") && v.contains("required")),
+        "banner flags external confirm requirement: {kvs:?}"
+    );
+
+    // Confirm Update action with token input when external confirm is true.
+    let actions: Vec<&tsui_core::ui::ActionSpec> = edger
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Actions { actions, .. } => Some(actions.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let confirm = actions
+        .iter()
+        .find(|a| a.action == "confirm")
+        .expect("Confirm Update action emitted");
+    assert_eq!(confirm.kind, ActionKind::Trigger);
+    assert!(
+        confirm
+            .fields
+            .iter()
+            .any(|f| f.name == "node" && f.value == "edger"),
+        "confirm targets the node: {:?}",
+        confirm.fields
+    );
+    assert!(
+        confirm.fields.iter().any(|f| f.name == "token"
+            && matches!(f.kind, ActionFieldKind::Text { .. })
+            && f.required),
+        "external-confirm confirm carries a required token text input: {:?}",
+        confirm.fields
+    );
+
+    // Nix Update carries the optional rollback_timeout_secs field.
+    let nix_update = actions
+        .iter()
+        .find(|a| {
+            a.action == "nix-update"
+                && a.fields
+                    .iter()
+                    .any(|f| f.name == "dry_build_only" && f.value == "false")
+        })
+        .expect("nix update action");
+    assert!(
+        nix_update
+            .fields
+            .iter()
+            .any(|f| f.name == "rollback_timeout_secs"
+                && matches!(f.kind, ActionFieldKind::Text { .. })
+                && !f.required),
+        "nix update carries optional rollback_timeout_secs: {:?}",
+        nix_update.fields
+    );
+
+    // sora has no pending rollback -> no Confirm Update action.
+    let sora = view
+        .sections
+        .iter()
+        .find(|s| s.id == "node-sora")
+        .expect("sora section");
+    let sora_confirm = sora.blocks.iter().any(|b| {
+        matches!(b, Block::Actions { actions, .. } if actions.iter().any(|a| a.action == "confirm"))
+    });
+    assert!(
+        !sora_confirm,
+        "node without pending_rollback must not emit Confirm Update"
+    );
+}
+
+#[test]
+fn render_view_confirm_action_omits_token_input_without_external_confirm() {
+    // implements: cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a@cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a
+    // task: a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3@a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3
+    let mut store = FleetStore::new();
+    let mut nix = nix_status(36);
+    let mut pending = pending_rollback_info();
+    pending.require_external_confirm = false;
+    nix.pending_rollback = Some(pending);
+    store.apply_fleet_event("fleet.edger.nix", &nix_payload(&nix), 100, true);
+
+    let view = render_view(&store.overview());
+    let edger = view
+        .sections
+        .iter()
+        .find(|s| s.id == "node-edger")
+        .expect("edger section");
+    let confirm = edger
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Actions { actions, .. } => Some(actions.iter()),
+            _ => None,
+        })
+        .flatten()
+        .find(|a| a.action == "confirm")
+        .expect("Confirm Update action emitted");
+    assert!(
+        !confirm.fields.iter().any(|f| f.name == "token"),
+        "no token input when external confirm is not required: {:?}",
+        confirm.fields
+    );
+}
