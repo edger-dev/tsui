@@ -8,6 +8,8 @@
 //! implements: 2c76289333cf3528feaee872baf0b4e60c99a7e794aa0eda042b14ac640af5b6@2c76289333cf3528feaee872baf0b4e60c99a7e794aa0eda042b14ac640af5b6
 //! task: 864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4@864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4
 //! task: 8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4@8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4
+//! implements: cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a@cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a
+//! task: a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3@a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,9 +20,9 @@ use tokio::sync::{RwLock, broadcast};
 use tsui_core::fleet::FleetStore;
 
 use crate::actions::{
-    ActionError, ActionHandler, AutoSyncRequest, AutoUpdateRequest, FetchActionRequest,
-    IncusRestoreRequest, IncusSnapshotRequest, IncusUpdateRequest, JobLogChunk, NixUpdateRequest,
-    NixUpdateScope, ReadOnlyActions, SyncActionRequest,
+    ActionError, ActionHandler, AutoSyncRequest, AutoUpdateRequest, ConfirmRequest,
+    FetchActionRequest, IncusRestoreRequest, IncusSnapshotRequest, IncusUpdateRequest, JobLogChunk,
+    NixUpdateRequest, NixUpdateScope, ReadOnlyActions, SyncActionRequest,
 };
 use crate::{fleet_json, render_html};
 
@@ -88,6 +90,7 @@ enum Route {
     ActionAutoSync,
     ActionNixUpdate,
     ActionAutoUpdate,
+    ActionConfirm,
     ActionIncusSnapshot,
     ActionIncusRestore,
     ActionIncusUpdate,
@@ -112,6 +115,7 @@ impl Route {
             | Self::ActionAutoSync
             | Self::ActionNixUpdate
             | Self::ActionAutoUpdate
+            | Self::ActionConfirm
             | Self::ActionIncusSnapshot
             | Self::ActionIncusRestore
             | Self::ActionIncusUpdate
@@ -131,6 +135,7 @@ fn parse_route(path: &str) -> Option<Route> {
         "/api/actions/auto-sync" => Some(Route::ActionAutoSync),
         "/api/actions/nix-update" => Some(Route::ActionNixUpdate),
         "/api/actions/auto-update" => Some(Route::ActionAutoUpdate),
+        "/api/actions/confirm" => Some(Route::ActionConfirm),
         "/api/actions/incus-snapshot" => Some(Route::ActionIncusSnapshot),
         "/api/actions/incus-restore" => Some(Route::ActionIncusRestore),
         "/api/actions/incus-update" => Some(Route::ActionIncusUpdate),
@@ -378,6 +383,7 @@ async fn dispatch_action(
                 ))
             })?;
             let dry_build_only = required_bool(body, "dry_build_only")?;
+            let rollback_timeout_secs = optional_u64(body, "rollback_timeout_secs")?;
             let reply = state
                 .actions
                 .nix_update(NixUpdateRequest {
@@ -385,10 +391,19 @@ async fn dispatch_action(
                     target_sha,
                     scope,
                     dry_build_only,
-                    rollback_timeout_secs: None,
+                    rollback_timeout_secs,
                 })
                 .await?;
             Ok(serde_json::json!({ "job_id": reply.job_id }).to_string())
+        }
+        Route::ActionConfirm => {
+            let node = required_string(body, "node")?;
+            let token = required_string(body, "token")?;
+            let reply = state
+                .actions
+                .confirm(ConfirmRequest { node, token })
+                .await?;
+            Ok(serde_json::json!({ "ok": true, "nix": reply.nix }).to_string())
         }
         Route::ActionAutoUpdate => {
             let node = required_string(body, "node")?;
@@ -470,6 +485,15 @@ fn required_bool(body: &serde_json::Value, key: &str) -> Result<bool, ActionErro
     body.get(key)
         .and_then(serde_json::Value::as_bool)
         .ok_or_else(|| ActionError::BadRequest(format!("missing boolean `{key}`")))
+}
+
+fn optional_u64(body: &serde_json::Value, key: &str) -> Result<Option<u64>, ActionError> {
+    match body.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+            ActionError::BadRequest(format!("`{key}` must be a non-negative integer"))
+        }),
+    }
 }
 
 fn parse_content_length(head: &str) -> Result<usize, BodyReadError> {

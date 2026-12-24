@@ -1,11 +1,14 @@
 //! Routed hub RPC [`tsui_web::ActionHandler`] implementation for `hub-console`.
 //!
 //! Dispatches `tsui-web` action and job log requests over the active
-//! `ConsumerApiClient` to `repo-0`, `nix-0`, `incus-0`, and `jobs-0` using
+//! `ConsumerApiClient` to `repo-0`, `nix-0` (including `confirm`), `incus-0`,
+//! and `jobs-0` using
 //! `facet-styx` compact expr encoding/decoding.
 //!
 //! implements: c93df334c916701b616af68104ea153266eb7e15deaee667f0e484c60b340e19@c93df334c916701b616af68104ea153266eb7e15deaee667f0e484c60b340e19
 //! task: 8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4@8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4
+//! implements: cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a@cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a
+//! task: a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3@a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -18,9 +21,9 @@ use moco_repo::schema::RepoStatus;
 use tokio::sync::RwLock;
 use tsui_web::{
     ActionError, ActionHandler, AutoSyncReply, AutoSyncRequest, AutoUpdateReply, AutoUpdateRequest,
-    BoxFuture, FetchActionReply, FetchActionRequest, IncusRestoreRequest, IncusSnapshotRequest,
-    IncusUpdateRequest, JobKilled, JobListItem, JobListReply, JobLogChunk, JobStarted,
-    NixUpdateRequest, NixUpdateScope, SyncActionRequest,
+    BoxFuture, ConfirmReply, ConfirmRequest, FetchActionReply, FetchActionRequest,
+    IncusRestoreRequest, IncusSnapshotRequest, IncusUpdateRequest, JobKilled, JobListItem,
+    JobListReply, JobLogChunk, JobStarted, NixUpdateRequest, NixUpdateScope, SyncActionRequest,
 };
 
 /// Active hub consumer client shared between the subscriber and action handler.
@@ -232,7 +235,7 @@ impl ActionHandler for HubActionHandler {
                 target_sha: req.target_sha,
                 scope,
                 dry_build_only: req.dry_build_only,
-                rollback_timeout_secs: None,
+                rollback_timeout_secs: req.rollback_timeout_secs,
             })
             .map_err(encode_err)?;
             let raw = self
@@ -261,6 +264,22 @@ impl ActionHandler for HubActionHandler {
             let reply: moco_nix::wire::SetAutoUpdateReply =
                 decode_styx_reply(&raw, moco_nix::wire::decode).map_err(decode_err)?;
             Ok(AutoUpdateReply {
+                nix: nix_status_json(&reply),
+            })
+        })
+    }
+
+    fn confirm(&self, req: ConfirmRequest) -> BoxFuture<'_, Result<ConfirmReply, ActionError>> {
+        Box::pin(async move {
+            let payload =
+                moco_nix::wire::encode(&moco_nix::wire::ConfirmRequest { token: req.token })
+                    .map_err(encode_err)?;
+            let raw = self
+                .route_bytes(&req.node, "nix-0", "confirm", payload)
+                .await?;
+            let reply: moco_nix::wire::ConfirmReply =
+                decode_styx_reply(&raw, moco_nix::wire::decode).map_err(decode_err)?;
+            Ok(ConfirmReply {
                 nix: nix_status_json(&reply),
             })
         })

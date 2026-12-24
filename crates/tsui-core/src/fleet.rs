@@ -16,6 +16,8 @@
 //! implements: 2c76289333cf3528feaee872baf0b4e60c99a7e794aa0eda042b14ac640af5b6@2c76289333cf3528feaee872baf0b4e60c99a7e794aa0eda042b14ac640af5b6
 //! task: 864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4@864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4
 //! task: 8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4@8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4
+//! implements: cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a@cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a
+//! task: a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3@a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -581,6 +583,9 @@ fn node_section(node: &NodeOverview) -> Section {
     }
     if let Some(nix) = &node.nix {
         blocks.extend(nix_blocks(nix));
+        if let Some(pending) = &nix.pending_rollback {
+            blocks.extend(pending_rollback_blocks(pending));
+        }
         blocks.push(nix_actions(&node.node_id, nix));
     }
     if let Some(containers) = &node.incus {
@@ -695,6 +700,12 @@ fn nix_actions(node_id: &str, nix: &NixStatus) -> Block {
                 ActionField::hidden("dry_build_only", "false"),
                 ActionField::select("scope", "Scope", nix_scope_options(), "system"),
                 ActionField::text("target_sha", "Target SHA", "optional SHA", false),
+                ActionField::text(
+                    "rollback_timeout_secs",
+                    "Rollback timeout (s)",
+                    "optional Tier 2 rollback timeout",
+                    false,
+                ),
             ],
             opens_drawer: true,
         },
@@ -735,6 +746,9 @@ fn nix_actions(node_id: &str, nix: &NixStatus) -> Block {
             ],
             opens_drawer: true,
         });
+    }
+    if let Some(pending) = &nix.pending_rollback {
+        actions.push(confirm_action(node_id, pending));
     }
     Block::Actions {
         title: "Nix".into(),
@@ -839,6 +853,60 @@ fn nix_blocks(nix: &NixStatus) -> Vec<Block> {
         }));
     }
     blocks
+}
+
+fn pending_rollback_blocks(pending: &moco_nix::schema::PendingRollbackInfo) -> Vec<Block> {
+    vec![
+        Block::KeyValue(KeyValue {
+            key: "rollback timer".into(),
+            value: pending.timer_unit.clone(),
+            tone: Some(StatusTone::Warn),
+        }),
+        Block::KeyValue(KeyValue {
+            key: "rollback deadline".into(),
+            value: pending.deadline_unix_secs.to_string(),
+            tone: Some(StatusTone::Warn),
+        }),
+        Block::KeyValue(KeyValue {
+            key: "previous system".into(),
+            value: pending.previous_system.clone(),
+            tone: None,
+        }),
+        Block::KeyValue(KeyValue {
+            key: "external confirm".into(),
+            value: if pending.require_external_confirm {
+                "required".into()
+            } else {
+                "auto".into()
+            },
+            tone: if pending.require_external_confirm {
+                Some(StatusTone::Warn)
+            } else {
+                Some(StatusTone::Ok)
+            },
+        }),
+    ]
+}
+
+fn confirm_action(node_id: &str, pending: &moco_nix::schema::PendingRollbackInfo) -> ActionSpec {
+    let mut fields = vec![ActionField::hidden("node", node_id)];
+    if pending.require_external_confirm {
+        fields.push(ActionField::text(
+            "token",
+            "Confirmation token",
+            "enter token",
+            true,
+        ));
+    }
+    ActionSpec {
+        id: format!("nix-confirm-{node_id}"),
+        label: "Confirm Update".into(),
+        action: "confirm".into(),
+        kind: ActionKind::Trigger,
+        tone: StatusTone::Warn,
+        fields,
+        opens_drawer: false,
+    }
 }
 
 fn container_table(containers: &[ContainerEntry]) -> Block {

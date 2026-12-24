@@ -6,7 +6,7 @@
 //! - `GET /api/fleet.json` → `200 application/json` with the structured fleet
 //! - `GET /healthz` → `200 text/plain` body `ok`
 //! - `GET /events` → `200 text/event-stream` pushing `refresh` notifications
-//! - `POST /api/actions/{fetch,sync,auto-sync,nix-update,auto-update,incus-snapshot,incus-restore,incus-update}` → bounded JSON action dispatch
+//! - `POST /api/actions/{fetch,sync,auto-sync,nix-update,auto-update,confirm,incus-snapshot,incus-restore,incus-update}` → bounded JSON action dispatch
 //! - `GET /api/jobs/<node>` → job list JSON
 //! - `GET /api/jobs/<node>/<job_id>/{logs,stream}` → incremental job log JSON / SSE
 //! - `POST /api/jobs/<node>/<job_id>/kill` → cancel running job
@@ -20,6 +20,8 @@
 //! implements: 2c76289333cf3528feaee872baf0b4e60c99a7e794aa0eda042b14ac640af5b6@2c76289333cf3528feaee872baf0b4e60c99a7e794aa0eda042b14ac640af5b6
 //! task: 864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4@864cdeebb1e3523efb4b0016c5ada14b8a6f95ab29cb3b70ffb61c25e63b66f4
 //! task: 8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4@8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4
+//! implements: cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a@cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a
+//! task: a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3@a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3
 
 pub mod actions;
 pub mod html;
@@ -90,12 +92,22 @@ fn node_json(node: &tsui_core::fleet::NodeOverview) -> serde_json::Value {
                 }),
                 None => serde_json::Value::Null,
             };
+            let pending_rollback = match &nix.pending_rollback {
+                Some(p) => serde_json::json!({
+                    "timer_unit": p.timer_unit,
+                    "deadline_unix_secs": p.deadline_unix_secs,
+                    "require_external_confirm": p.require_external_confirm,
+                    "previous_system": p.previous_system,
+                }),
+                None => serde_json::Value::Null,
+            };
             serde_json::json!({
                 "platform": format!("{:?}", nix.platform),
                 "system": system,
                 "home_manager": home_manager,
                 "auto_update": nix.auto_update,
                 "active_job_id": nix.active_job_id,
+                "pending_rollback": pending_rollback,
             })
         }
         None => serde_json::Value::Null,
