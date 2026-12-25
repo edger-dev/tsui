@@ -959,3 +959,16 @@ fn container_table(containers: &[ContainerEntry]) -> Block {
         rows,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_fleet_topic_keeps_qualified_peer_node_ids() {
+        assert_eq!(
+            parse_fleet_topic("fleet.edger::yolo.nix"),
+            Some(("edger::yolo", CellKind::Nix))
+        );
+    }
+}

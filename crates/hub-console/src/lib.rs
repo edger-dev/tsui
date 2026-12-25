@@ -290,3 +290,138 @@ async fn recv_vox<T: facet::Facet<'static>>(rx: &mut vox::Rx<T>) -> Option<T> {
     let _ = got.map(|value| slot = Some(value));
     slot
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use moco_nix::schema::{GenInfo, NixStatus, Platform};
+    use tsui_core::fleet::{CellKind, FleetStore, NodeRef};
+
+    fn nix_payload(generation: u64) -> Vec<u8> {
+        let status = NixStatus {
+            platform: Platform::NixOS,
+            system: Some(GenInfo {
+                generation,
+                label: format!("nixos-system-{generation}"),
+                store_path: format!("/nix/store/0000-nixos-system-{generation}"),
+                activated_at: Some(1_700_000_000),
+                rev: Some("deadbeef".to_string()),
+            }),
+            home_manager: None,
+            auto_update: false,
+            active_job_id: None,
+            pending_rollback: None,
+        };
+        moco_nix::wire::encode(&status).expect("encode nix status")
+    }
+
+    fn nix_generation(store: &FleetStore, node_id: &str) -> Option<u64> {
+        store
+            .node_state(node_id)?
+            .cells
+            .get(&CellKind::Nix)?
+            .nix
+            .as_ref()?
+            .system
+            .as_ref()
+            .map(|g| g.generation)
+    }
+
+    #[test]
+    fn carried_fleet_hub_nix_correlates_with_peered_topology() {
+        let mut store = FleetStore::new();
+        store.apply_topology_snapshot(
+            &[NodeRef {
+                node_id: "hub::hub".to_string(),
+                links: vec!["stable".to_string()],
+            }],
+            100,
+        );
+        let event = HubEvent::retained("fleet.hub.nix", nix_payload(7)).with_publisher("hub::hub");
+        assert!(apply_event(&mut store, &event));
+        assert!(store.node_state("hub").is_none());
+        let state = store.node_state("hub::hub").expect("peered hub node");
+        assert!(state.online);
+        assert_eq!(nix_generation(&store, "hub::hub"), Some(7));
+    }
+
+    #[test]
+    fn carried_yolo_events_from_two_peers_stay_distinct() {
+        let mut store = FleetStore::new();
+        assert!(apply_event(
+            &mut store,
+            &HubEvent::retained("fleet.yolo.nix", nix_payload(1)).with_publisher("edger::yolo"),
+        ));
+        assert!(apply_event(
+            &mut store,
+            &HubEvent::retained("fleet.yolo.nix", nix_payload(2)).with_publisher("pc::yolo"),
+        ));
+        assert!(store.node_state("yolo").is_none());
+        assert_eq!(nix_generation(&store, "edger::yolo"), Some(1));
+        assert_eq!(nix_generation(&store, "pc::yolo"), Some(2));
+    }
+
+    #[test]
+    fn carried_delete_clears_only_the_originating_peers_node() {
+        let mut store = FleetStore::new();
+        store.apply_topology_snapshot(
+            &[
+                NodeRef {
+                    node_id: "edger::yolo".to_string(),
+                    links: vec!["stable".to_string()],
+                },
+                NodeRef {
+                    node_id: "pc::yolo".to_string(),
+                    links: vec!["stable".to_string()],
+                },
+            ],
+            100,
+        );
+        assert!(apply_event(
+            &mut store,
+            &HubEvent::retained("fleet.yolo.nix", nix_payload(1)).with_publisher("edger::yolo"),
+        ));
+        assert!(apply_event(
+            &mut store,
+            &HubEvent::retained("fleet.yolo.nix", nix_payload(2)).with_publisher("pc::yolo"),
+        ));
+        assert!(apply_event(
+            &mut store,
+            &HubEvent::delete_retained("fleet.yolo.nix").with_publisher("edger::yolo"),
+        ));
+        assert_eq!(nix_generation(&store, "edger::yolo"), None);
+        assert_eq!(nix_generation(&store, "pc::yolo"), Some(2));
+    }
+
+    #[test]
+    fn local_publisher_or_no_publisher_stays_unqualified() {
+        let mut store = FleetStore::new();
+        assert!(apply_event(
+            &mut store,
+            &HubEvent::retained("fleet.edger.nix", nix_payload(1)).with_publisher("edger"),
+        ));
+        assert_eq!(nix_generation(&store, "edger"), Some(1));
+        assert!(store.node_state("edger::edger").is_none());
+
+        let mut store = FleetStore::new();
+        assert!(apply_event(
+            &mut store,
+            &HubEvent::retained("fleet.edger.nix", nix_payload(2)),
+        ));
+        assert_eq!(nix_generation(&store, "edger"), Some(2));
+        assert!(store.node_state("edger::edger").is_none());
+    }
+
+    #[test]
+    fn already_qualified_topic_is_not_double_prefixed() {
+        let mut store = FleetStore::new();
+        assert!(apply_event(
+            &mut store,
+            &HubEvent::retained("fleet.edger::yolo.nix", nix_payload(3))
+                .with_publisher("edger::edger"),
+        ));
+        assert_eq!(nix_generation(&store, "edger::yolo"), Some(3));
+        assert!(store.node_state("edger::edger::yolo").is_none());
+    }
+}

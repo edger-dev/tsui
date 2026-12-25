@@ -974,3 +974,214 @@ fn render_view_confirm_action_omits_token_input_without_external_confirm() {
         confirm.fields
     );
 }
+
+#[test]
+fn local_host_nests_qualified_self_node_id_under_bare_child() {
+    let mut store = FleetStore::new();
+    store.apply_topology_snapshot(
+        &[
+            NodeRef {
+                node_id: "edger".into(),
+                links: vec!["stable".into()],
+            },
+            NodeRef {
+                node_id: "yolo".into(),
+                links: vec!["stable".into()],
+            },
+        ],
+        100,
+    );
+    store.apply_fleet_event(
+        "fleet.edger.incus",
+        &incus_payload(vec![container(
+            "yolo",
+            ContainerState::Running,
+            ContainerKind::NixOS,
+            Some("edger::yolo"),
+        )]),
+        100,
+        true,
+    );
+    store.apply_fleet_event(
+        "fleet.yolo.repo",
+        &repo_payload(vec![repo_status("tsui", false)]),
+        110,
+        true,
+    );
+
+    let overview = store.overview();
+    let ids: Vec<&str> = overview.nodes.iter().map(|n| n.node_id.as_str()).collect();
+    assert_eq!(ids, vec!["edger"], "bare child is nested, not top-level");
+    let edger = node(&overview, "edger");
+    let incus = edger.incus.as_ref().expect("edger incus entries");
+    let yolo = incus.iter().find(|c| c.name == "yolo").expect("yolo entry");
+    let nested = yolo
+        .nested
+        .as_ref()
+        .expect("qualified local child nests under its host");
+    assert_eq!(nested.node_id, "yolo");
+    assert!(nested.online);
+    assert_eq!(
+        nested
+            .repos
+            .as_ref()
+            .and_then(|r| r.first())
+            .map(|r| r.name.as_str()),
+        Some("tsui")
+    );
+}
+
+#[test]
+fn peered_host_nests_exact_and_bare_self_node_id_children() {
+    let mut store = FleetStore::new();
+    store.apply_topology_snapshot(
+        &[
+            NodeRef {
+                node_id: "edger::edger".into(),
+                links: vec!["stable".into()],
+            },
+            NodeRef {
+                node_id: "edger::yolo".into(),
+                links: vec!["stable".into()],
+            },
+            NodeRef {
+                node_id: "edger::web".into(),
+                links: vec!["stable".into()],
+            },
+        ],
+        100,
+    );
+    store.apply_fleet_event(
+        "fleet.edger::edger.incus",
+        &incus_payload(vec![
+            container(
+                "yolo",
+                ContainerState::Running,
+                ContainerKind::NixOS,
+                Some("edger::yolo"),
+            ),
+            container(
+                "web",
+                ContainerState::Running,
+                ContainerKind::OCI,
+                Some("web"),
+            ),
+        ]),
+        100,
+        true,
+    );
+
+    let overview = store.overview();
+    let ids: Vec<&str> = overview.nodes.iter().map(|n| n.node_id.as_str()).collect();
+    assert_eq!(ids, vec!["edger::edger"]);
+    let host = node(&overview, "edger::edger");
+    let incus = host.incus.as_ref().expect("host incus entries");
+    let yolo = incus.iter().find(|c| c.name == "yolo").expect("yolo entry");
+    assert_eq!(
+        yolo.nested.as_ref().map(|n| n.node_id.as_str()),
+        Some("edger::yolo"),
+        "exact qualified self_node_id matches"
+    );
+    let web = incus.iter().find(|c| c.name == "web").expect("web entry");
+    assert_eq!(
+        web.nested.as_ref().map(|n| n.node_id.as_str()),
+        Some("edger::web"),
+        "bare self_node_id qualifies with the host's peer prefix"
+    );
+}
+
+#[test]
+fn two_peered_hosts_nest_same_container_name_without_collision() {
+    let mut store = FleetStore::new();
+    store.apply_topology_snapshot(
+        &[
+            NodeRef {
+                node_id: "edger::edger".into(),
+                links: vec!["stable".into()],
+            },
+            NodeRef {
+                node_id: "edger::yolo".into(),
+                links: vec!["stable".into()],
+            },
+            NodeRef {
+                node_id: "pc::pc".into(),
+                links: vec!["stable".into()],
+            },
+            NodeRef {
+                node_id: "pc::yolo".into(),
+                links: vec!["stable".into()],
+            },
+        ],
+        100,
+    );
+    store.apply_fleet_event(
+        "fleet.edger::edger.incus",
+        &incus_payload(vec![container(
+            "yolo",
+            ContainerState::Running,
+            ContainerKind::NixOS,
+            Some("yolo"),
+        )]),
+        100,
+        true,
+    );
+    store.apply_fleet_event(
+        "fleet.pc::pc.incus",
+        &incus_payload(vec![container(
+            "yolo",
+            ContainerState::Running,
+            ContainerKind::NixOS,
+            Some("yolo"),
+        )]),
+        100,
+        true,
+    );
+    store.apply_fleet_event(
+        "fleet.edger::yolo.repo",
+        &repo_payload(vec![repo_status("edger-work", false)]),
+        110,
+        true,
+    );
+    store.apply_fleet_event(
+        "fleet.pc::yolo.repo",
+        &repo_payload(vec![repo_status("pc-work", false)]),
+        110,
+        true,
+    );
+
+    let overview = store.overview();
+    let ids: Vec<&str> = overview.nodes.iter().map(|n| n.node_id.as_str()).collect();
+    assert_eq!(ids, vec!["edger::edger", "pc::pc"]);
+
+    let edger_child = node(&overview, "edger::edger")
+        .incus
+        .as_ref()
+        .and_then(|cs| cs.iter().find(|c| c.name == "yolo"))
+        .and_then(|c| c.nested.as_ref())
+        .expect("edger::yolo nested under edger::edger");
+    assert_eq!(edger_child.node_id, "edger::yolo");
+    assert_eq!(
+        edger_child
+            .repos
+            .as_ref()
+            .and_then(|r| r.first())
+            .map(|r| r.name.as_str()),
+        Some("edger-work")
+    );
+
+    let pc_child = node(&overview, "pc::pc")
+        .incus
+        .as_ref()
+        .and_then(|cs| cs.iter().find(|c| c.name == "yolo"))
+        .and_then(|c| c.nested.as_ref())
+        .expect("pc::yolo nested under pc::pc");
+    assert_eq!(pc_child.node_id, "pc::yolo");
+    assert_eq!(
+        pc_child
+            .repos
+            .as_ref()
+            .and_then(|r| r.first())
+            .map(|r| r.name.as_str()),
+        Some("pc-work")
+    );
+}
