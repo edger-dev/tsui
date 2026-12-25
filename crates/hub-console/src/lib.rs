@@ -11,6 +11,8 @@
 //! task: 8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4@8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4
 //! implements: cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a@cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a
 //! task: a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3@a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3
+//! implements: 9a395e15b917ebe4cabe84cb43b9a102f4bc1d7be91f8e2a39fda59fb7408ba0@9a395e15b917ebe4cabe84cb43b9a102f4bc1d7be91f8e2a39fda59fb7408ba0
+//! task: 7611607e225eb220a0b41ed4151d67fa9d240c3754e12cae2196ec934bf3aacb@7611607e225eb220a0b41ed4151d67fa9d240c3754e12cae2196ec934bf3aacb
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -125,13 +127,35 @@ pub fn snapshot_refs(snapshot: &TopologySnapshot) -> Vec<NodeRef> {
 
 /// Apply one hub event directly to the store (returns whether the topic was a
 /// known fleet cell).
+///
+/// A publisher label of the form `<peer>::...` carries a node's event from a
+/// peered hub; an unqualified `fleet.<node>.<cell>` topic is qualified with
+/// `<peer>::` before it reaches the store, for both snapshots and deletes.
 pub fn apply_event(store: &mut FleetStore, event: &HubEvent) -> bool {
-    store.apply_fleet_event(
-        &event.topic,
-        &event.payload,
-        event.ts_unix_ms,
-        event.retained,
-    )
+    let topic = correlated_topic(event);
+    store.apply_fleet_event(&topic, &event.payload, event.ts_unix_ms, event.retained)
+}
+
+fn correlated_topic(event: &HubEvent) -> String {
+    let Some(publisher) = event.publisher.as_deref() else {
+        return event.topic.clone();
+    };
+    let Some((peer, _)) = publisher.split_once("::") else {
+        return event.topic.clone();
+    };
+    if peer.is_empty() {
+        return event.topic.clone();
+    }
+    let Some(rest) = event.topic.strip_prefix("fleet.") else {
+        return event.topic.clone();
+    };
+    let Some((node_id, cell)) = rest.rsplit_once('.') else {
+        return event.topic.clone();
+    };
+    if node_id.is_empty() || node_id.contains("::") {
+        return event.topic.clone();
+    }
+    format!("fleet.{peer}::{node_id}.{cell}")
 }
 
 /// Publish a refresh notification on the broadcast channel (ignores no

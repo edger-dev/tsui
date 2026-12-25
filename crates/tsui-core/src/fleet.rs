@@ -18,6 +18,8 @@
 //! task: 8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4@8b7e716b4410992ed5ee4be761bf0b63cbff8f73061f8ea187486592f5263bb4
 //! implements: cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a@cfbe65370ed2d90c29bdafb85751b042af46cb7e2b25938b0cbbf88a3e46a56a
 //! task: a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3@a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3
+//! implements: 9a395e15b917ebe4cabe84cb43b9a102f4bc1d7be91f8e2a39fda59fb7408ba0@9a395e15b917ebe4cabe84cb43b9a102f4bc1d7be91f8e2a39fda59fb7408ba0
+//! task: 7611607e225eb220a0b41ed4151d67fa9d240c3754e12cae2196ec934bf3aacb@7611607e225eb220a0b41ed4151d67fa9d240c3754e12cae2196ec934bf3aacb
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -323,6 +325,38 @@ impl FleetStore {
         }
     }
 
+    /// Resolve a container's raw `self_node_id` for the known node ids, from
+    /// the perspective of `host_id`.
+    ///
+    /// A publisher reports the child in its own namespace: an exact known id
+    /// matches directly; a local host (no `::`) may report `<host>::<child>`,
+    /// whose bare child is a known node; and a peered host (`<peer>::...`) may
+    /// report a bare child that qualifies to `<peer>::<child>`. Returns `None`
+    /// when nothing known matches or the resolution names the host itself.
+    fn resolve_child_node_id(&self, host_id: &str, raw_child: &str) -> Option<String> {
+        if raw_child != host_id && self.nodes.contains_key(raw_child) {
+            return Some(raw_child.to_string());
+        }
+        if !host_id.contains("::") {
+            let prefix = format!("{host_id}::");
+            if let Some(local_child) = raw_child.strip_prefix(&prefix)
+                && local_child != host_id
+                && self.nodes.contains_key(local_child)
+            {
+                return Some(local_child.to_string());
+            }
+        }
+        if let Some((peer, _)) = host_id.split_once("::")
+            && !raw_child.contains("::")
+        {
+            let qualified = format!("{peer}::{raw_child}");
+            if qualified != host_id && self.nodes.contains_key(&qualified) {
+                return Some(qualified);
+            }
+        }
+        None
+    }
+
     /// Build the correlated fleet overview: top-level hosts plus nested
     /// container nodes.
     ///
@@ -344,12 +378,12 @@ impl FleetStore {
                 && let Some(containers) = &cell.incus
             {
                 for container in containers {
-                    if let Some(child) = &container.self_node_id
-                        && child != host_id
+                    if let Some(child) = container
+                        .self_node_id
+                        .as_deref()
+                        .and_then(|raw| self.resolve_child_node_id(host_id, raw))
                     {
-                        child_map
-                            .entry(child.clone())
-                            .or_insert_with(|| host_id.clone());
+                        child_map.entry(child).or_insert_with(|| host_id.clone());
                     }
                 }
             }
@@ -372,9 +406,9 @@ impl FleetStore {
                     .map(|container| {
                         let nested = container
                             .self_node_id
-                            .as_ref()
-                            .filter(|child| self.nodes.contains_key(*child))
-                            .map(|child| Box::new(self.node_overview(child)));
+                            .as_deref()
+                            .and_then(|raw| self.resolve_child_node_id(id, raw))
+                            .map(|child| Box::new(self.node_overview(&child)));
                         ContainerEntry {
                             name: container.name.clone(),
                             state: container.state,
