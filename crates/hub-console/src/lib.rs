@@ -13,6 +13,8 @@
 //! task: a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3@a853e5055f4a4e47940074b0104796117be9f2aa03ebfdddd3d84913b997eab3
 //! implements: 9a395e15b917ebe4cabe84cb43b9a102f4bc1d7be91f8e2a39fda59fb7408ba0@9a395e15b917ebe4cabe84cb43b9a102f4bc1d7be91f8e2a39fda59fb7408ba0
 //! task: 7611607e225eb220a0b41ed4151d67fa9d240c3754e12cae2196ec934bf3aacb@7611607e225eb220a0b41ed4151d67fa9d240c3754e12cae2196ec934bf3aacb
+//! implements: 56001c2402c7110c4d340038898b6006a6bf9ddac92bde838fee15af2dfeea96@56001c2402c7110c4d340038898b6006a6bf9ddac92bde838fee15af2dfeea96
+//! task: a3fb6ee4bfc727cd2d4dae1dad48582f28d2aa1f59d950200e99dbfb20e3a971@a3fb6ee4bfc727cd2d4dae1dad48582f28d2aa1f59d950200e99dbfb20e3a971
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,6 +43,13 @@ pub struct Config {
 
 /// Default listen address when `HUB_CONSOLE_LISTEN` is unset.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8090";
+
+/// Default interval for periodic topology reconciliation (`ConsumerApi::topology`).
+pub const DEFAULT_TOPOLOGY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default minimum interval between on-demand topology refreshes triggered by a
+/// live `fleet.` event naming a node currently marked offline.
+pub const DEFAULT_OFFLINE_REFRESH_DEBOUNCE: Duration = Duration::from_secs(2);
 
 impl Config {
     /// Load configuration from a lookup function (environment).
@@ -158,6 +167,18 @@ fn correlated_topic(event: &HubEvent) -> String {
     format!("fleet.{peer}::{node_id}.{cell}")
 }
 
+/// The node id a `fleet.<node>.<cell>` event correlates to (after peer
+/// qualification), or `None` when the topic is not a correlated fleet cell.
+fn correlated_node_id(event: &HubEvent) -> Option<String> {
+    let topic = correlated_topic(event);
+    let rest = topic.strip_prefix("fleet.")?;
+    let (node_id, cell) = rest.rsplit_once('.')?;
+    if node_id.is_empty() || cell.is_empty() {
+        return None;
+    }
+    Some(node_id.to_string())
+}
+
 /// Publish a refresh notification on the broadcast channel (ignores no
 /// receivers).
 pub fn notify(updates: &broadcast::Sender<()>) {
@@ -188,6 +209,31 @@ pub async fn run_subscriber_with_client(
     updates: broadcast::Sender<()>,
     shared_client: SharedHubClient,
 ) {
+    run_subscriber_with_refresh(
+        hub_addr,
+        auth_token,
+        store,
+        updates,
+        shared_client,
+        DEFAULT_TOPOLOGY_REFRESH_INTERVAL,
+        DEFAULT_OFFLINE_REFRESH_DEBOUNCE,
+    )
+    .await;
+}
+
+/// Same as [`run_subscriber_with_client`], with explicit topology refresh
+/// timing: `refresh_interval` is the periodic reconciliation period and
+/// `offline_debounce` is the minimum gap between on-demand refreshes triggered
+/// when a live `fleet.` event names an offline node.
+pub async fn run_subscriber_with_refresh(
+    hub_addr: String,
+    auth_token: Option<String>,
+    store: Arc<RwLock<FleetStore>>,
+    updates: broadcast::Sender<()>,
+    shared_client: SharedHubClient,
+    refresh_interval: Duration,
+    offline_debounce: Duration,
+) {
     let mut failures: u32 = 0;
     loop {
         let outcome = connect_and_subscribe(
@@ -196,6 +242,8 @@ pub async fn run_subscriber_with_client(
             &store,
             &updates,
             &shared_client,
+            refresh_interval,
+            offline_debounce,
         )
         .await;
         *shared_client.write().await = None;
@@ -243,6 +291,8 @@ async fn connect_and_subscribe(
     store: &Arc<RwLock<FleetStore>>,
     updates: &broadcast::Sender<()>,
     shared_client: &SharedHubClient,
+    refresh_interval: Duration,
+    offline_debounce: Duration,
 ) -> Result<(), String> {
     let client = connect_consumer(hub_addr).await?;
     if let Some(token) = auth_token {
@@ -264,6 +314,13 @@ async fn connect_and_subscribe(
         s.apply_topology_snapshot(&snapshot_refs(&snapshot), now_unix_ms());
     }
     notify(updates);
+
+    // Periodic topology reconciliation: the initial snapshot just ran, so the
+    // immediate first tick is consumed and refreshes start one interval later.
+    let mut refresh_tick = tokio::time::interval(refresh_interval);
+    refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    refresh_tick.tick().await;
+    let mut last_refresh = tokio::time::Instant::now();
 
     // Live topology tail, owned by a per-connection task that ends with it.
     let (topo_tx, mut topo_rx) = vox::channel::<HubTopologyEvent>();
@@ -297,15 +354,59 @@ async fn connect_and_subscribe(
                 .await;
         });
     }
-    while let Some(event) = recv_vox(&mut fleet_rx).await {
-        let mut s = store.write().await;
-        apply_event(&mut s, &event);
-        drop(s);
-        notify(updates);
+    loop {
+        tokio::select! {
+            got = recv_vox(&mut fleet_rx) => {
+                let Some(event) = got else {
+                    break;
+                };
+                let trigger_refresh = {
+                    let mut s = store.write().await;
+                    apply_event(&mut s, &event);
+                    let correlated = correlated_node_id(&event);
+                    let is_offline = correlated
+                        .as_deref()
+                        .is_some_and(|id| {
+                            s.node_state(id).is_some_and(|state| !state.online)
+                        });
+                    !event.retained && !event.payload.is_empty() && is_offline
+                };
+                notify(updates);
+                if trigger_refresh && last_refresh.elapsed() >= offline_debounce {
+                    refresh_topology(&client, store, updates).await;
+                    last_refresh = tokio::time::Instant::now();
+                }
+            }
+            _ = refresh_tick.tick() => {
+                refresh_topology(&client, store, updates).await;
+                last_refresh = tokio::time::Instant::now();
+            }
+        }
     }
     topology_task.abort();
     // The fleet subscription ended: return so the caller reconnects.
     Ok(())
+}
+
+/// Reconcile `FleetStore` presence from a fresh topology snapshot. Transient
+/// errors are logged and skipped: the active `fleet.` subscription stays alive
+/// and connection loss still drives reconnects.
+async fn refresh_topology(
+    client: &ConsumerApiClient,
+    store: &Arc<RwLock<FleetStore>>,
+    updates: &broadcast::Sender<()>,
+) {
+    match client.topology().await {
+        Ok(snapshot) => {
+            let mut s = store.write().await;
+            s.apply_topology_snapshot(&snapshot_refs(&snapshot), now_unix_ms());
+            drop(s);
+            notify(updates);
+        }
+        Err(err) => {
+            eprintln!("hub-console: topology refresh failed: {err:?}");
+        }
+    }
 }
 
 async fn recv_vox<T: facet::Facet<'static>>(rx: &mut vox::Rx<T>) -> Option<T> {
@@ -447,5 +548,20 @@ mod tests {
         ));
         assert_eq!(nix_generation(&store, "edger::yolo"), Some(3));
         assert!(store.node_state("edger::edger::yolo").is_none());
+    }
+
+    #[test]
+    fn correlated_node_id_reads_local_and_peered_fleet_topics() {
+        let local = HubEvent::retained("fleet.p2.nix", nix_payload(1));
+        assert_eq!(correlated_node_id(&local).as_deref(), Some("p2"));
+        let peered =
+            HubEvent::retained("fleet.p2.nix", nix_payload(1)).with_publisher("remote::p2");
+        assert_eq!(correlated_node_id(&peered).as_deref(), Some("remote::p2"));
+        let other = HubEvent::retained("other.p2.nix", nix_payload(1));
+        assert_eq!(correlated_node_id(&other), None);
+        assert_eq!(
+            correlated_node_id(&HubEvent::retained("fleet.p2", nix_payload(1))),
+            None
+        );
     }
 }

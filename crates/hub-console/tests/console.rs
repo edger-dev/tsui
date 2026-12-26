@@ -1119,11 +1119,8 @@ async fn on_demand_refresh_marks_offline_peered_node_online_on_live_fleet_event(
     let remote_publisher = consumer(&hub_addr).await;
     remote_publisher
         .publish(
-            HubEvent::retained(
-                "fleet.p2.nix",
-                moco_nix::wire::encode(&nix(5)).unwrap(),
-            )
-            .with_publisher("remote::p2"),
+            HubEvent::retained("fleet.p2.nix", moco_nix::wire::encode(&nix(5)).unwrap())
+                .with_publisher("remote::p2"),
         )
         .await
         .expect("publish fleet.p2.nix");
@@ -1131,11 +1128,11 @@ async fn on_demand_refresh_marks_offline_peered_node_online_on_live_fleet_event(
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut online = false;
     while Instant::now() < deadline {
-        if let Some(state) = store.read().await.node_state("remote::p2") {
-            if state.online {
-                online = true;
-                break;
-            }
+        if let Some(state) = store.read().await.node_state("remote::p2")
+            && state.online
+        {
+            online = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1180,11 +1177,11 @@ async fn periodic_refresh_reconciles_peered_node_disconnect_and_keeps_snapshot()
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut online = false;
     while Instant::now() < deadline {
-        if let Some(state) = store.read().await.node_state("remote::p2") {
-            if state.online {
-                online = true;
-                break;
-            }
+        if let Some(state) = store.read().await.node_state("remote::p2")
+            && state.online
+        {
+            online = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1197,11 +1194,8 @@ async fn periodic_refresh_reconciles_peered_node_disconnect_and_keeps_snapshot()
     let publisher = consumer(&hub_addr).await;
     publisher
         .publish(
-            HubEvent::retained(
-                "fleet.p2.nix",
-                moco_nix::wire::encode(&nix(9)).unwrap(),
-            )
-            .with_publisher("remote::p2"),
+            HubEvent::retained("fleet.p2.nix", moco_nix::wire::encode(&nix(9)).unwrap())
+                .with_publisher("remote::p2"),
         )
         .await
         .expect("publish fleet.p2.nix");
@@ -1222,16 +1216,19 @@ async fn periodic_refresh_reconciles_peered_node_disconnect_and_keeps_snapshot()
     .await;
 
     // Disconnect p2 from the remote hub; periodic refresh must flip it offline
-    // while preserving last_seen and the nix snapshot.
+    // while preserving last_seen and the nix snapshot. `shutdown()` requests
+    // the close and dropping the handle releases the connection's local side
+    // so the hub's teardown runs (as in hub's own end-to-end test).
     let _ = p2.shutdown();
+    drop(p2);
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut offline = false;
     while Instant::now() < deadline {
-        if let Some(state) = store.read().await.node_state("remote::p2") {
-            if !state.online {
-                offline = true;
-                break;
-            }
+        if let Some(state) = store.read().await.node_state("remote::p2")
+            && !state.online
+        {
+            offline = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1255,6 +1252,5 @@ async fn periodic_refresh_reconciles_peered_node_disconnect_and_keeps_snapshot()
         Some(9),
         "nix snapshot kept after disconnect"
     );
-    drop(state);
     subscriber.abort();
 }
