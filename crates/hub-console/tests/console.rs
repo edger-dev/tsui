@@ -1017,3 +1017,244 @@ async fn console_renders_pending_rollback_and_confirms_via_nix_rpc() {
     console_server.abort();
     hub_task.abort();
 }
+
+// ── Topology refresh: periodic + on-demand presence reconciliation ──────────
+
+fn attach(hub: &ServedHub) -> vox::MemoryLink {
+    let (peer, hub_link) = vox::memory_link_pair(64);
+    let hub = hub.clone();
+    tokio::spawn(async move {
+        let _ = hub::serve_connection(hub, hub_link).await;
+    });
+    peer
+}
+
+/// A dialer reaching `remote` in memory and serving `local` on its reverse lane.
+fn dialer(remote: &ServedHub, local: &ServedHub) -> hub::Dialer {
+    let peer = remote.peers().name().unwrap().to_string();
+    let (remote, local) = (remote.clone(), local.clone());
+    Arc::new(move || {
+        let link = attach(&remote);
+        let acceptor = hub::serve::peer_consumer_acceptor(&local, &peer);
+        Box::pin(async move {
+            vox::initiator_on(link)
+                .on_lane(acceptor)
+                .establish_connection()
+                .await
+                .map_err(|e| format!("{e:?}"))
+        })
+    })
+}
+
+/// Two in-process hubs: `local` peers outbound with `remote` (one hop).
+fn peered_hubs() -> (ServedHub, ServedHub) {
+    let local = ServedHub::new().with_peers(hub::Peers::new("local"));
+    let remote = ServedHub::new().with_peers(hub::Peers::new("remote"));
+    local
+        .peers()
+        .add("remote", dialer(&remote, &local))
+        .unwrap();
+    (local, remote)
+}
+
+/// Register a node daemon on `hub`; the returned handle owns the connection
+/// (drop it to disconnect the node).
+async fn node_on(hub: &ServedHub, name: &str) -> vox::ConnectionHandle {
+    let config = node::NodeConfig::new(
+        hub_protocol::NodeId(name.to_string()),
+        hub_protocol::LinkLabel::stable(),
+        Some(node::HubEndpoint("memory://topology-refresh".to_string())),
+        Vec::new(),
+        "1.0.0".to_string(),
+    )
+    .expect("node config");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        node::serve_and_register_with(attach(hub), &config, Arc::new(node::Connectors::new())),
+    )
+    .await
+    .expect("no timeout")
+    .expect("node registers")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_demand_refresh_marks_offline_peered_node_online_on_live_fleet_event() {
+    // implements: 56001c2402c7110c4d340038898b6006a6bf9ddac92bde838fee15af2dfeea96@56001c2402c7110c4d340038898b6006a6bf9ddac92bde838fee15af2dfeea96
+    // task: a3fb6ee4bfc727cd2d4dae1dad48582f28d2aa1f59d950200e99dbfb20e3a971@a3fb6ee4bfc727cd2d4dae1dad48582f28d2aa1f59d950200e99dbfb20e3a971
+    let (local, remote) = peered_hubs();
+    let listener = HubListener::bind("127.0.0.1:0").await.expect("bind hub");
+    let hub_addr = listener.local_addr().to_string();
+    let _serving = tokio::spawn(listener.serve(local.clone()));
+
+    let store = Arc::new(tokio::sync::RwLock::new(FleetStore::new()));
+    let (updates, _rx) = tokio::sync::broadcast::channel(64);
+    let shared_client: hub_console::SharedHubClient = Arc::new(tokio::sync::RwLock::new(None));
+    let subscriber = tokio::spawn(hub_console::run_subscriber_with_refresh(
+        hub_addr.clone(),
+        None,
+        Arc::clone(&store),
+        updates.clone(),
+        Arc::clone(&shared_client),
+        Duration::from_secs(3600),
+        Duration::from_millis(10),
+    ));
+
+    // The subscriber connected and seeded its initial (empty) topology.
+    eventually(|| {
+        let shared_client = Arc::clone(&shared_client);
+        async move { shared_client.read().await.is_some() }
+    })
+    .await;
+    assert!(
+        store.read().await.node_ids().is_empty(),
+        "no nodes yet in initial snapshot"
+    );
+
+    // p2 registers on the peer hub; the console is not told by a topology push.
+    let _p2 = node_on(&remote, "p2").await;
+
+    // A live retained fleet event published on the remote hub is carried to
+    // the console's `fleet.` subscription. p2 is offline in the store, so the
+    // debounced on-demand refresh must reconcile it to online.
+    let remote_publisher = consumer(&hub_addr).await;
+    remote_publisher
+        .publish(
+            HubEvent::retained(
+                "fleet.p2.nix",
+                moco_nix::wire::encode(&nix(5)).unwrap(),
+            )
+            .with_publisher("remote::p2"),
+        )
+        .await
+        .expect("publish fleet.p2.nix");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut online = false;
+    while Instant::now() < deadline {
+        if let Some(state) = store.read().await.node_state("remote::p2") {
+            if state.online {
+                online = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        online,
+        "remote::p2 must become online within 5s of a live fleet event (on-demand refresh)"
+    );
+    subscriber.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn periodic_refresh_reconciles_peered_node_disconnect_and_keeps_snapshot() {
+    // implements: 56001c2402c7110c4d340038898b6006a6bf9ddac92bde838fee15af2dfeea96@56001c2402c7110c4d340038898b6006a6bf9ddac92bde838fee15af2dfeea96
+    // task: a3fb6ee4bfc727cd2d4dae1dad48582f28d2aa1f59d950200e99dbfb20e3a971@a3fb6ee4bfc727cd2d4dae1dad48582f28d2aa1f59d950200e99dbfb20e3a971
+    let (local, remote) = peered_hubs();
+    let listener = HubListener::bind("127.0.0.1:0").await.expect("bind hub");
+    let hub_addr = listener.local_addr().to_string();
+    let _serving = tokio::spawn(listener.serve(local.clone()));
+
+    let store = Arc::new(tokio::sync::RwLock::new(FleetStore::new()));
+    let (updates, _rx) = tokio::sync::broadcast::channel(64);
+    let shared_client: hub_console::SharedHubClient = Arc::new(tokio::sync::RwLock::new(None));
+    let subscriber = tokio::spawn(hub_console::run_subscriber_with_refresh(
+        hub_addr.clone(),
+        None,
+        Arc::clone(&store),
+        updates.clone(),
+        Arc::clone(&shared_client),
+        Duration::from_millis(100),
+        Duration::from_secs(2),
+    ));
+
+    eventually(|| {
+        let shared_client = Arc::clone(&shared_client);
+        async move { shared_client.read().await.is_some() }
+    })
+    .await;
+
+    // Register p2 on the remote hub; no fleet event is published, so only the
+    // periodic topology refresh can make it visible.
+    let p2 = node_on(&remote, "p2").await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut online = false;
+    while Instant::now() < deadline {
+        if let Some(state) = store.read().await.node_state("remote::p2") {
+            if state.online {
+                online = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        online,
+        "remote::p2 must become online via periodic refresh (no fleet event published)"
+    );
+
+    // Publish p2's nix snapshot so a disconnect must keep it.
+    let publisher = consumer(&hub_addr).await;
+    publisher
+        .publish(
+            HubEvent::retained(
+                "fleet.p2.nix",
+                moco_nix::wire::encode(&nix(9)).unwrap(),
+            )
+            .with_publisher("remote::p2"),
+        )
+        .await
+        .expect("publish fleet.p2.nix");
+    eventually(|| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .read()
+                .await
+                .node_state("remote::p2")
+                .and_then(|s| s.cells.get(&tsui_core::fleet::CellKind::Nix).cloned())
+                .and_then(|c| c.nix)
+                .and_then(|n| n.system)
+                .map(|g| g.generation)
+                == Some(9)
+        }
+    })
+    .await;
+
+    // Disconnect p2 from the remote hub; periodic refresh must flip it offline
+    // while preserving last_seen and the nix snapshot.
+    let _ = p2.shutdown();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut offline = false;
+    while Instant::now() < deadline {
+        if let Some(state) = store.read().await.node_state("remote::p2") {
+            if !state.online {
+                offline = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let state = store.read().await;
+    let state = state.node_state("remote::p2").expect("remote::p2 kept");
+    assert!(
+        offline && !state.online,
+        "remote::p2 must transition offline via periodic refresh after disconnect"
+    );
+    assert!(
+        state.last_seen_unix_ms.is_some(),
+        "last_seen kept after disconnect"
+    );
+    assert_eq!(
+        state
+            .cells
+            .get(&tsui_core::fleet::CellKind::Nix)
+            .and_then(|c| c.nix.as_ref())
+            .and_then(|n| n.system.as_ref())
+            .map(|g| g.generation),
+        Some(9),
+        "nix snapshot kept after disconnect"
+    );
+    drop(state);
+    subscriber.abort();
+}
